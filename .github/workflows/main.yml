@@ -1,0 +1,89 @@
+name: Run ASCII Telegram Bot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ascii-telegram-bot
+  cancel-in-progress: true
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install FFmpeg and monospace font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install python-telegram-bot opencv-python-headless pillow numpy flask
+          fi
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared.deb
+          rm -f cloudflared.deb
+          cloudflared --version
+
+      - name: Start Cloudflare Tunnel and Telegram Bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PORT: "8000"
+        run: |
+          set -euo pipefail
+
+          if [ -z "${BOT_TOKEN:-}" ]; then
+            echo "Error: BOT_TOKEN secret missing hai."
+            exit 1
+          fi
+
+          TUNNEL_LOG="$(mktemp)"
+          cleanup() {
+            if [ -n "${TUNNEL_PID:-}" ]; then
+              kill "$TUNNEL_PID" 2>/dev/null || true
+            fi
+            rm -f "$TUNNEL_LOG"
+          }
+          trap cleanup EXIT
+
+          cloudflared tunnel --url "http://localhost:${PORT}" > "$TUNNEL_LOG" 2>&1 &
+          TUNNEL_PID=$!
+
+          BASE_URL=""
+          for i in $(seq 1 30); do
+            BASE_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | head -n 1 || true)
+            if [ -n "$BASE_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ -z "$BASE_URL" ]; then
+            echo "Error: Cloudflare tunnel URL nahi mila. Log:"
+            cat "$TUNNEL_LOG"
+            exit 1
+          fi
+
+          echo "Public Web URL: $BASE_URL"
+          export BASE_URL PORT
+          python -u bot.py
