@@ -1,4 +1,5 @@
 import asyncio
+import html
 import io
 import json
 import os
@@ -6,6 +7,9 @@ import re
 import shutil
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -18,6 +22,7 @@ from telegram import (
     InputMediaDocument,
     Update,
 )
+from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
@@ -46,20 +51,65 @@ STORE_CHAT_ID = _parse_chat_id(os.environ.get("STORE_CHAT_ID") or "@filestoreing
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000").rstrip("/")
 PORT = int(os.environ.get("PORT", "8000"))
 
+# GitHub Actions self-control config (auto-populated inside GitHub Actions)
+GITHUB_TOKEN = (os.environ.get("GITHUB_TOKEN") or "").strip()
+GITHUB_REPO = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+GITHUB_RUN_ID = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+GITHUB_REF_NAME = (os.environ.get("GITHUB_REF_NAME") or "main").strip()
+WORKFLOW_FILE = (os.environ.get("BOT_WORKFLOW_FILE") or "main.yml").strip()
+PAUSED_RELEASE_TAG = "bot-paused"
+GITHUB_API_VERSION = "2026-03-10"
+USER_AGENT = "ascii-studio-bot"
+
 INDEX_FILENAME = "ascii_index.json"
 INDEX_CAPTION = "ASCII_STORE_INDEX"
+BOT_START_TIME = time.monotonic()
 
 UPLOAD_DIR = Path("uploads").resolve()
 OUTPUT_DIR = Path("outputs").resolve()
 UPLOAD_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
 
-MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Exact Telegram Bot API getFile limit (20 MiB)
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile limit (20 MiB)
 ID_PATTERN = re.compile(r"^[a-f0-9]{10}$")
 REQUIRED_FILES = {"meta.json", "frames.bin.gz"}
 ALLOWED_FILES = {"meta.json", "frames.bin.gz", "audio.m4a"}
+PUBLIC_META_KEYS = (
+    "mode",
+    "cols",
+    "rows",
+    "fps",
+    "frameCount",
+    "duration",
+    "chars",
+    "cellRatio",
+    "tint",
+    "hasAudio",
+    "audioFile",
+)
+ADMIN_META_FILE = "admin_meta.json"
+ITEMS_PER_PAGE = 5
+
+STYLE_PRESETS = {
+    "color": ("Original Color", "color", None),
+    "white": ("Classic White", "bw", "#f5f5f5"),
+    "green": ("Matrix Green", "bw", "#00ff66"),
+    "cyan": ("Cyber Cyan", "bw", "#00e5ff"),
+    "amber": ("Amber CRT", "bw", "#ffb000"),
+}
+
+TINT_PRESETS = {
+    "white": ("White", "#f5f5f5"),
+    "green": ("Green", "#00ff66"),
+    "cyan": ("Cyan", "#00e5ff"),
+    "amber": ("Amber", "#ffb000"),
+    "rose": ("Rose", "#ff4d6d"),
+    "violet": ("Violet", "#b388ff"),
+}
+TINT_TO_LABEL = {hex_val.lower(): label for label, hex_val in TINT_PRESETS.values()}
 
 PENDING_JOBS: dict[str, dict[str, str]] = {}
+PENDING_RENAME: dict[int, str] = {}
 STORE_LOCK = asyncio.Lock()
 _STORE_INDEX: dict[str, dict] = {}
 _INDEX_MSG_ID: int | None = None
@@ -67,11 +117,31 @@ _INDEX_LOADED = False
 
 web_app = Flask(__name__)
 
+
+@web_app.after_request
+def _harden_headers(resp):
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+@web_app.errorhandler(404)
+def _handle_404(_err):
+    return ("Not found", 404, {"Content-Type": "text/plain; charset=utf-8"})
+
+
+@web_app.errorhandler(500)
+def _handle_500(_err):
+    return ("Unavailable", 500, {"Content-Type": "text/plain; charset=utf-8"})
+
+
 WATCH_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="robots" content="noindex, nofollow" />
   <title>ASCII</title>
   <style>
     * {
@@ -138,7 +208,7 @@ WATCH_TEMPLATE = """<!doctype html>
       const FONT_FAMILY = '"Courier New", "Liberation Mono", "DejaVu Sans Mono", monospace';
       const AMBIENT_CHARS = ":-=+*#%@";
 
-      // Block page zoom, context menu, text selection, drag, and save shortcuts
+      // Block zoom, context menu, text selection, drag, and save shortcuts
       document.addEventListener("contextmenu", (e) => e.preventDefault());
       document.addEventListener("selectstart", (e) => e.preventDefault());
       document.addEventListener("dragstart", (e) => e.preventDefault());
@@ -172,11 +242,12 @@ WATCH_TEMPLATE = """<!doctype html>
       const tapCue = document.getElementById("tap-cue");
 
       let meta = null;
+      let tintColor = "#f5f5f5";
       let frameBytes = null;
       let framesReady = false;
       let cellCount = 0;
 
-      // Web Audio API state (reliable unlock on mobile Chrome and Safari)
+      // Web Audio API state
       let hasAudio = false;
       let audioCtx = null;
       let audioRawBytes = null;
@@ -212,17 +283,25 @@ WATCH_TEMPLATE = """<!doctype html>
       let particles = [];
       let introFrameIdx = 0;
       let maxEndMs = 2000;
-      let phase = "boot"; // boot -> intro -> play (continuous autoplay loop)
+      let phase = "boot";
       let phaseStartMs = 0;
       let activeOffsetSec = 0;
       let lastAmbientMs = performance.now();
 
       function showTapCue() {
+        tapCue.style.color = tintColor;
         tapCue.classList.add("show");
       }
 
       function hideTapCue() {
         tapCue.classList.remove("show");
+      }
+
+      function resolveTint() {
+        if (meta && meta.mode === "bw" && typeof meta.tint === "string" && /^#[0-9a-f]{6}$/i.test(meta.tint)) {
+          return meta.tint;
+        }
+        return "#f5f5f5";
       }
 
       function attachGestureListeners() {
@@ -517,7 +596,7 @@ WATCH_TEMPLATE = """<!doctype html>
         actx.font = `bold ${fontPx * dpr}px ${FONT_FAMILY}`;
         actx.textBaseline = "middle";
         actx.textAlign = "center";
-        actx.fillStyle = "#f5f5f5";
+        actx.fillStyle = tintColor;
         for (let i = 1; i < meta.chars.length; i++) {
           actx.fillText(meta.chars[i], i * aw + aw * 0.5, ah * 0.5);
         }
@@ -534,6 +613,7 @@ WATCH_TEMPLATE = """<!doctype html>
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         if (!meta) return;
+        tintColor = resolveTint();
 
         const padX = 2;
         const padY = 2;
@@ -689,7 +769,7 @@ WATCH_TEMPLATE = """<!doctype html>
         ctx.font = `bold 8px ${FONT_FAMILY}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillStyle = "#ededed";
+        ctx.fillStyle = tintColor;
 
         for (let i = 0; i < ambient.length; i++) {
           const a = ambient[i];
@@ -789,7 +869,7 @@ WATCH_TEMPLATE = """<!doctype html>
             ctx.font = `bold ${fontPx}px ${FONT_FAMILY}`;
             ctx.textAlign = "left";
             ctx.textBaseline = "middle";
-            ctx.fillStyle = "#f5f5f5";
+            ctx.fillStyle = tintColor;
             for (let r = 0; r < rows; r++) {
               const rowOff = base + r * cols;
               let line = "";
@@ -925,11 +1005,10 @@ WATCH_TEMPLATE = """<!doctype html>
       async function prefetchAudio() {
         try {
           const res = await fetch(`/data/${VIDEO_ID}/${meta.audioFile}`);
-          if (!res.ok) throw new Error(`audio HTTP ${res.status}`);
+          if (!res.ok) throw new Error("audio unavailable");
           audioRawBytes = await res.arrayBuffer();
           decodeAudioIfReady();
-        } catch (err) {
-          console.error(err);
+        } catch (_) {
           audioFetchFailed = true;
           gateDismissed = true;
           hideTapCue();
@@ -945,8 +1024,9 @@ WATCH_TEMPLATE = """<!doctype html>
 
         try {
           const metaRes = await fetch(`/data/${VIDEO_ID}/meta.json`);
-          if (!metaRes.ok) throw new Error("Failed to load metadata");
+          if (!metaRes.ok) throw new Error("metadata unavailable");
           meta = await metaRes.json();
+          tintColor = resolveTint();
           cellCount = meta.cols * meta.rows;
           hasAudio = Boolean(meta.hasAudio && meta.audioFile);
 
@@ -967,7 +1047,7 @@ WATCH_TEMPLATE = """<!doctype html>
 
           const frameTask = fetch(`/data/${VIDEO_ID}/frames.bin.gz`)
             .then((r) => {
-              if (!r.ok) throw new Error("Failed to load frames");
+              if (!r.ok) throw new Error("stream unavailable");
               return r.arrayBuffer();
             })
             .then(decodeFrames)
@@ -979,9 +1059,7 @@ WATCH_TEMPLATE = """<!doctype html>
 
           tasks.push(frameTask);
           await Promise.all(tasks);
-        } catch (err) {
-          console.error(err);
-        }
+        } catch (_) {}
       }
 
       boot();
@@ -993,6 +1071,10 @@ WATCH_TEMPLATE = """<!doctype html>
 """
 
 
+def _esc(val: object) -> str:
+    return html.escape(str(val or ""), quote=True)
+
+
 def is_admin(user_id: int | None) -> bool:
     return user_id is not None and user_id == ADMIN_ID
 
@@ -1000,6 +1082,183 @@ def is_admin(user_id: int | None) -> bool:
 def is_public_https(url: str) -> bool:
     return url.startswith("https://") and "localhost" not in url and "127.0.0.1" not in url
 
+
+def github_control_enabled() -> bool:
+    return bool(GITHUB_TOKEN and GITHUB_REPO and "/" in GITHUB_REPO)
+
+
+def _format_uptime() -> str:
+    secs = int(max(0, time.monotonic() - BOT_START_TIME))
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, sec = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h {mins}m {sec}s"
+    return f"{mins}m {sec}s"
+
+
+def _format_size(kb: float) -> str:
+    if kb >= 1024:
+        return f"{kb / 1024.0:.2f} MB"
+    return f"{kb:.1f} KB"
+
+
+def _style_label(mode: str, tint: str | None) -> str:
+    if mode != "bw":
+        return "Original Color"
+    t = (tint or "#f5f5f5").lower()
+    return f"Mono ({TINT_TO_LABEL.get(t, t)})"
+
+
+def _write_split_meta(
+    output_dir: Path,
+    public_meta: dict,
+    admin_meta: dict,
+) -> None:
+    clean_pub = {k: public_meta[k] for k in PUBLIC_META_KEYS if k in public_meta}
+    if clean_pub.get("mode") == "bw" and not clean_pub.get("tint"):
+        clean_pub["tint"] = "#f5f5f5"
+    (output_dir / "meta.json").write_text(json.dumps(clean_pub), encoding="utf-8")
+    (output_dir / ADMIN_META_FILE).write_text(json.dumps(admin_meta), encoding="utf-8")
+
+
+# ---------- GitHub Actions Self-Control Helpers ----------
+
+def _gh_headers() -> dict[str, str]:
+    return {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+    }
+
+
+def _gh_request(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    timeout: int = 20,
+) -> tuple[int, object]:
+    url = f"https://api.github.com{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=_gh_headers(), method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if not raw:
+                return resp.status, None
+            return resp.status, json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="ignore")
+        return exc.code, raw
+
+
+def gh_is_paused() -> bool | None:
+    if not github_control_enabled():
+        return None
+    status, _ = _gh_request(
+        "GET", f"/repos/{GITHUB_REPO}/releases/tags/{PAUSED_RELEASE_TAG}"
+    )
+    if status == 200:
+        return True
+    if status == 404:
+        return False
+    return None
+
+
+def gh_set_paused() -> None:
+    if not github_control_enabled():
+        raise RuntimeError("GitHub Actions control is not configured in this environment.")
+    status, data = _gh_request(
+        "POST",
+        f"/repos/{GITHUB_REPO}/releases",
+        payload={
+            "tag_name": PAUSED_RELEASE_TAG,
+            "name": "Bot Paused",
+            "body": "Created automatically when the owner stopped the action from Telegram.",
+            "draft": False,
+            "prerelease": True,
+            "make_latest": "false",
+        },
+    )
+    if status in (200, 201):
+        return
+    if status == 422:
+        check_status, _ = _gh_request(
+            "GET", f"/repos/{GITHUB_REPO}/releases/tags/{PAUSED_RELEASE_TAG}"
+        )
+        if check_status == 200:
+            return
+    raise RuntimeError(
+        f"Failed to set pause flag (HTTP {status}: {str(data)[:180]}). "
+        "Make sure workflow permissions include contents: write."
+    )
+
+
+def gh_clear_paused() -> None:
+    if not github_control_enabled():
+        return
+    status, data = _gh_request(
+        "GET", f"/repos/{GITHUB_REPO}/releases/tags/{PAUSED_RELEASE_TAG}"
+    )
+    if status == 200 and isinstance(data, dict) and "id" in data:
+        _gh_request("DELETE", f"/repos/{GITHUB_REPO}/releases/{data['id']}")
+    _gh_request("DELETE", f"/repos/{GITHUB_REPO}/git/refs/tags/{PAUSED_RELEASE_TAG}")
+
+
+def gh_find_active_run_id() -> int | None:
+    if GITHUB_RUN_ID.isdigit():
+        return int(GITHUB_RUN_ID)
+    if not github_control_enabled():
+        return None
+    status, data = _gh_request(
+        "GET",
+        f"/repos/{GITHUB_REPO}/actions/workflows/{urllib.parse.quote(WORKFLOW_FILE)}/runs?per_page=10",
+    )
+    if status != 200 or not isinstance(data, dict):
+        return None
+    for run in data.get("workflow_runs", []):
+        if isinstance(run, dict) and run.get("status") != "completed":
+            rid = run.get("id")
+            if isinstance(rid, int):
+                return rid
+    return None
+
+
+def gh_cancel_current_run() -> None:
+    run_id = gh_find_active_run_id()
+    if run_id is None:
+        raise RuntimeError("Could not locate the active workflow run ID.")
+    status, data = _gh_request(
+        "POST", f"/repos/{GITHUB_REPO}/actions/runs/{run_id}/cancel"
+    )
+    if status not in (200, 202, 204):
+        raise RuntimeError(
+            f"Cancel request failed (HTTP {status}: {str(data)[:180]}). "
+            "Ensure workflow permissions include actions: write."
+        )
+
+
+def gh_dispatch_restart() -> None:
+    if not github_control_enabled():
+        raise RuntimeError("GitHub Actions control is not configured in this environment.")
+    gh_clear_paused()
+    status, data = _gh_request(
+        "POST",
+        f"/repos/{GITHUB_REPO}/actions/workflows/{urllib.parse.quote(WORKFLOW_FILE)}/dispatches",
+        payload={"ref": GITHUB_REF_NAME},
+    )
+    if status not in (200, 204):
+        raise RuntimeError(
+            f"Restart dispatch failed (HTTP {status}: {str(data)[:180]}). "
+            "Ensure workflow permissions include actions: write."
+        )
+
+
+# ---------- Telegram Channel Storage Helpers ----------
 
 async def _read_index_from_channel(bot) -> tuple[dict[str, dict], int | None]:
     chat = await bot.get_chat(STORE_CHAT_ID)
@@ -1023,8 +1282,44 @@ async def _read_index_from_channel(bot) -> tuple[dict[str, dict], int | None]:
     return data, pinned.message_id
 
 
-async def _write_index_to_channel(bot, index_data: dict[str, dict]) -> None:
+async def _remove_index_from_channel_locked(bot) -> str:
     global _INDEX_MSG_ID
+    if _INDEX_MSG_ID is None:
+        return "already clean"
+
+    msg_id = _INDEX_MSG_ID
+    try:
+        await bot.unpin_chat_message(chat_id=STORE_CHAT_ID, message_id=msg_id)
+    except TelegramError:
+        pass
+
+    try:
+        await bot.delete_message(chat_id=STORE_CHAT_ID, message_id=msg_id)
+        _INDEX_MSG_ID = None
+        return "removed empty index from channel"
+    except BadRequest as exc:
+        # Fallback if older than Telegram's 48-hour deleteMessage limit
+        payload = b"{}"
+        try:
+            await bot.edit_message_media(
+                chat_id=STORE_CHAT_ID,
+                message_id=msg_id,
+                media=InputMediaDocument(
+                    media=io.BytesIO(payload),
+                    caption=INDEX_CAPTION,
+                    filename=INDEX_FILENAME,
+                ),
+            )
+        except TelegramError:
+            pass
+        return f"could not delete old index post ({exc}); emptied it instead"
+
+
+async def _write_index_to_channel_locked(bot, index_data: dict[str, dict]) -> str:
+    global _INDEX_MSG_ID
+    if not index_data:
+        return await _remove_index_from_channel_locked(bot)
+
     payload = json.dumps(index_data, separators=(",", ":")).encode("utf-8")
     if len(payload) > MAX_DOWNLOAD_BYTES:
         raise RuntimeError("Index file exceeded the 20 MiB Telegram download limit.")
@@ -1041,10 +1336,10 @@ async def _write_index_to_channel(bot, index_data: dict[str, dict]) -> None:
                 message_id=_INDEX_MSG_ID,
                 media=media,
             )
-            return
+            return "updated"
         except BadRequest as exc:
             if "not modified" in str(exc).lower():
-                return
+                return "unchanged"
             print(f"Index edit failed ({exc}); sending a new pinned index.")
 
     sent = await bot.send_document(
@@ -1060,6 +1355,7 @@ async def _write_index_to_channel(bot, index_data: dict[str, dict]) -> None:
         message_id=sent.message_id,
         disable_notification=True,
     )
+    return "created"
 
 
 async def _ensure_index_loaded_locked(bot) -> None:
@@ -1079,6 +1375,10 @@ async def store_restore_all(bot) -> tuple[list[str], list[str]]:
 
     async with STORE_LOCK:
         await _ensure_index_loaded_locked(bot)
+
+        # Auto-clean leftover empty 2-byte index file if no videos exist
+        if not _STORE_INDEX and _INDEX_MSG_ID is not None:
+            await _remove_index_from_channel_locked(bot)
 
         for video_id, entry in list(_STORE_INDEX.items()):
             if not ID_PATTERN.match(video_id) or not isinstance(entry, dict):
@@ -1103,12 +1403,28 @@ async def store_restore_all(bot) -> tuple[list[str], list[str]]:
                 with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
                     names = set(zf.namelist())
                     if not REQUIRED_FILES.issubset(names):
-                        print(f"Skipping invalid archive for {video_id}")
                         skipped.append(video_id)
                         continue
                     for fname in ALLOWED_FILES:
                         if fname in names:
                             (tmp_dir / fname).write_bytes(zf.read(fname))
+
+                # Strip internal metadata from public meta.json (even for older backups)
+                raw_meta = json.loads((tmp_dir / "meta.json").read_text(encoding="utf-8"))
+                mode = str(entry.get("mode") or raw_meta.get("mode") or "color")
+                tint = entry.get("tint") or raw_meta.get("tint") or ("#f5f5f5" if mode == "bw" else None)
+                if mode == "bw":
+                    raw_meta["tint"] = tint
+                admin_meta = {
+                    "videoId": video_id,
+                    "title": str(entry.get("title") or raw_meta.get("title") or video_id),
+                    "mode": mode,
+                    "tint": tint,
+                    "hasAudio": bool(entry.get("hasAudio", raw_meta.get("hasAudio", False))),
+                    "sizeKB": float(entry.get("sizeKB", raw_meta.get("sizeKB", 0))),
+                    "createdAt": str(entry.get("createdAt") or raw_meta.get("createdAt") or ""),
+                }
+                _write_split_meta(tmp_dir, raw_meta, admin_meta)
 
                 shutil.rmtree(target_dir, ignore_errors=True)
                 tmp_dir.rename(target_dir)
@@ -1127,10 +1443,7 @@ async def store_save(
     bot,
     video_id: str,
     output_dir: Path,
-    title: str,
-    mode: str,
-    size_kb: float,
-    created_at: str,
+    admin_meta: dict,
 ) -> None:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -1143,9 +1456,11 @@ async def store_save(
     if len(payload) > MAX_DOWNLOAD_BYTES:
         size_mb = len(payload) / (1024 * 1024)
         raise RuntimeError(
-            f"Archive is {size_mb:.1f} MiB, over Telegram's 20 MiB bot download limit."
+            f"Archive is {size_mb:.1f} MiB, over Telegram's 20 MiB download limit."
         )
 
+    title = admin_meta["title"]
+    mode = admin_meta["mode"]
     caption = f"{title} | {mode.upper()} | {video_id}"[:1024]
     sent = await bot.send_document(
         chat_id=STORE_CHAT_ID,
@@ -1165,10 +1480,12 @@ async def store_save(
                 "file_id": sent.document.file_id,
                 "title": title,
                 "mode": mode,
-                "sizeKB": size_kb,
-                "createdAt": created_at,
+                "tint": admin_meta.get("tint"),
+                "hasAudio": bool(admin_meta.get("hasAudio")),
+                "sizeKB": float(admin_meta.get("sizeKB", 0)),
+                "createdAt": admin_meta["createdAt"],
             }
-            await _write_index_to_channel(bot, _STORE_INDEX)
+            await _write_index_to_channel_locked(bot, _STORE_INDEX)
         except Exception:
             _STORE_INDEX.pop(video_id, None)
             try:
@@ -1176,6 +1493,36 @@ async def store_save(
             except TelegramError:
                 pass
             raise
+
+
+async def store_update_fields(bot, video_id: str, **updates) -> bool:
+    item_dir = OUTPUT_DIR / video_id
+    if not item_dir.exists():
+        return False
+
+    pub_path = item_dir / "meta.json"
+    adm_path = item_dir / ADMIN_META_FILE
+    pub_meta = json.loads(pub_path.read_text(encoding="utf-8"))
+    adm_meta = json.loads(adm_path.read_text(encoding="utf-8")) if adm_path.exists() else {}
+
+    if "title" in updates:
+        adm_meta["title"] = updates["title"]
+    if "tint" in updates and pub_meta.get("mode") == "bw":
+        pub_meta["tint"] = updates["tint"]
+        adm_meta["tint"] = updates["tint"]
+
+    _write_split_meta(item_dir, pub_meta, adm_meta)
+
+    async with STORE_LOCK:
+        await _ensure_index_loaded_locked(bot)
+        if video_id in _STORE_INDEX:
+            for k, v in updates.items():
+                if k == "tint" and _STORE_INDEX[video_id].get("mode") != "bw":
+                    continue
+                _STORE_INDEX[video_id][k] = v
+            await _write_index_to_channel_locked(bot, _STORE_INDEX)
+
+    return True
 
 
 async def store_delete(bot, video_id: str) -> tuple[bool, str]:
@@ -1191,24 +1538,56 @@ async def store_delete(bot, video_id: str) -> tuple[bool, str]:
 
         entry = _STORE_INDEX.pop(video_id, None)
         if entry is not None:
-            await _write_index_to_channel(bot, _STORE_INDEX)
+            idx_status = await _write_index_to_channel_locked(bot, _STORE_INDEX)
             ch_msg_id = entry.get("msg_id")
+            suffix = f" ({idx_status})" if not _STORE_INDEX else ""
             if isinstance(ch_msg_id, int):
                 try:
                     await bot.delete_message(chat_id=STORE_CHAT_ID, message_id=ch_msg_id)
-                    return True, f"removed from hosting and {STORE_CHAT_ID}"
+                    return True, f"Deleted from hosting and store{suffix}."
                 except BadRequest as exc:
                     return True, (
-                        f"removed from hosting and index (will not restore); "
-                        f"could not delete channel post ({exc})"
+                        f"Removed from hosting & index{suffix}. "
+                        f"Old channel post could not be deleted ({exc})."
                     )
                 except TelegramError as exc:
-                    return True, (
-                        f"removed from hosting and index; channel delete error ({exc})"
-                    )
-            return True, "removed from hosting and index"
+                    return True, f"Removed from hosting & index{suffix}. Channel error: {exc}"
+            return True, f"Removed from hosting & index{suffix}."
 
-    return existed_local, "local only"
+    return existed_local, "Removed local files only."
+
+
+def load_local_item(video_id: str) -> dict | None:
+    entry = OUTPUT_DIR / video_id
+    pub_path = entry / "meta.json"
+    if not ID_PATTERN.match(video_id) or not pub_path.exists():
+        return None
+    try:
+        pub = json.loads(pub_path.read_text(encoding="utf-8"))
+    except Exception:
+        pub = {}
+    adm_path = entry / ADMIN_META_FILE
+    try:
+        adm = json.loads(adm_path.read_text(encoding="utf-8")) if adm_path.exists() else {}
+    except Exception:
+        adm = {}
+
+    mode = str(adm.get("mode") or pub.get("mode") or "color")
+    tint = adm.get("tint") or pub.get("tint") or ("#f5f5f5" if mode == "bw" else None)
+    return {
+        "id": video_id,
+        "title": str(adm.get("title") or video_id),
+        "mode": mode,
+        "tint": tint,
+        "style": _style_label(mode, tint),
+        "hasAudio": bool(adm.get("hasAudio", pub.get("hasAudio", False))),
+        "sizeKB": float(adm.get("sizeKB", 0)),
+        "duration": float(pub.get("duration", 0)),
+        "cols": int(pub.get("cols", 0)),
+        "rows": int(pub.get("rows", 0)),
+        "createdAt": str(adm.get("createdAt") or ""),
+        "mtime": pub_path.stat().st_mtime,
+    }
 
 
 def list_local_items() -> list[dict]:
@@ -1216,56 +1595,171 @@ def list_local_items() -> list[dict]:
     for entry in OUTPUT_DIR.iterdir():
         if not entry.is_dir() or not ID_PATTERN.match(entry.name):
             continue
-        meta_path = entry / "meta.json"
-        if not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
-        items.append(
-            {
-                "id": entry.name,
-                "title": str(meta.get("title") or entry.name),
-                "mode": "B&W" if meta.get("mode") == "bw" else "Color",
-                "hasAudio": bool(meta.get("hasAudio")),
-                "sizeKB": meta.get("sizeKB", 0),
-                "createdAt": str(meta.get("createdAt") or ""),
-                "mtime": meta_path.stat().st_mtime,
-            }
-        )
+        item = load_local_item(entry.name)
+        if item:
+            items.append(item)
     items.sort(key=lambda x: (x["createdAt"], x["mtime"]), reverse=True)
     return items
 
 
-def _build_list_chunks(items: list[dict], heading: str) -> list[tuple[str, InlineKeyboardMarkup]]:
-    chunks: list[tuple[str, InlineKeyboardMarkup]] = []
+# ---------- Rich Admin UI Builders (HTML) ----------
+
+async def _build_dashboard() -> tuple[str, InlineKeyboardMarkup]:
+    items = list_local_items()
+    total_kb = sum(i["sizeKB"] for i in items)
+    audio_count = sum(1 for i in items if i["hasAudio"])
+
+    paused_state = await asyncio.to_thread(gh_is_paused)
+    if paused_state is False:
+        guard_text = "Armed (auto-restart ON)"
+    elif paused_state is True:
+        guard_text = "Paused by owner"
+    elif github_control_enabled():
+        guard_text = "Checking..."
+    else:
+        guard_text = "Not configured (local)"
+
+    text = (
+        "<b>ASCII Studio — Control Panel</b>\n"
+        "<blockquote>"
+        f"<b>Status:</b> <code>Online</code>\n"
+        f"<b>Uptime:</b> <code>{_esc(_format_uptime())}</code>\n"
+        f"<b>Hosted:</b> <code>{len(items)}</code> ({audio_count} with audio)\n"
+        f"<b>Storage:</b> <code>{_esc(_format_size(total_kb))}</code>\n"
+        f"<b>Auto-Restart:</b> <code>{_esc(guard_text)}</code>\n"
+        f"<b>Store:</b> <code>{_esc(STORE_CHAT_ID)}</code>\n"
+        f"<b>Server:</b> <code>{_esc(BASE_URL)}</code>"
+        "</blockquote>\n"
+        "Send any video (under 20 MiB) to host it permanently."
+    )
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"Library ({len(items)})", callback_data="panel:list"),
+                InlineKeyboardButton("Refresh", callback_data="panel:home"),
+            ],
+            [
+                InlineKeyboardButton("Clean Index", callback_data="panel:clean"),
+                InlineKeyboardButton("Upload Tips", callback_data="panel:upload"),
+            ],
+            [
+                InlineKeyboardButton("Restart Action", callback_data="act:restart"),
+                InlineKeyboardButton("Stop Action", callback_data="act:stop"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+def _build_library_page(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    items = list_local_items()
+    if not items:
+        text = (
+            "<b>Hosted Library</b>\n"
+            "<blockquote>No animations hosted yet.\n"
+            "Send me a video (under 20 MiB) to create your first live ASCII link.</blockquote>"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("Back to Panel", callback_data="panel:home")]]
+        )
+        return text, kb
+
+    total_pages = max(1, (len(items) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * ITEMS_PER_PAGE
+    batch = items[start : start + ITEMS_PER_PAGE]
     public = is_public_https(BASE_URL)
-    per_chunk = 8
 
-    for start in range(0, len(items), per_chunk):
-        batch = items[start : start + per_chunk]
-        lines = [heading if start == 0 else f"{heading} (cont.)"]
-        buttons: list[list[InlineKeyboardButton]] = []
+    lines = [f"<b>Hosted Library</b> — <code>{len(items)}</code> total (page {page + 1}/{total_pages})"]
+    buttons: list[list[InlineKeyboardButton]] = []
 
-        for idx, item in enumerate(batch, start=start + 1):
-            vid = item["id"]
-            watch_url = f"{BASE_URL}/watch/{vid}"
-            audio_tag = ", Audio" if item.get("hasAudio") else ""
-            lines.append(
-                f"{idx}. {item['title']} ({item['mode']}{audio_tag}, {item['sizeKB']} KB)\n   {watch_url}"
-            )
+    for idx, item in enumerate(batch, start=start + 1):
+        vid = item["id"]
+        watch_url = f"{BASE_URL}/watch/{vid}"
+        audio_tag = "Audio" if item["hasAudio"] else "Silent"
+        lines.append(
+            f"<blockquote>"
+            f"<b>#{idx} {_esc(item['title'])}</b>\n"
+            f"Style: <code>{_esc(item['style'])}</code> · {audio_tag} · <code>{_esc(_format_size(item['sizeKB']))}</code>\n"
+            f"ID: <code>{vid}</code>\n"
+            f"{_esc(watch_url)}"
+            f"</blockquote>"
+        )
+        row: list[InlineKeyboardButton] = []
+        if public:
+            row.append(InlineKeyboardButton(f"Open #{idx}", url=watch_url))
+        row.append(InlineKeyboardButton(f"Manage #{idx}", callback_data=f"item:{vid}"))
+        buttons.append(row)
 
-            row: list[InlineKeyboardButton] = []
-            if public:
-                row.append(InlineKeyboardButton(f"Open #{idx}", url=watch_url))
-            row.append(InlineKeyboardButton(f"Delete #{idx}", callback_data=f"del:{vid}"))
-            buttons.append(row)
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("Prev", callback_data=f"page:{page - 1}"))
+    nav.append(InlineKeyboardButton("Panel", callback_data="panel:home"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton("Next", callback_data=f"page:{page + 1}"))
+    buttons.append(nav)
 
-        chunks.append(("\n".join(lines), InlineKeyboardMarkup(buttons)))
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
-    return chunks
 
+def _build_item_card(item: dict) -> tuple[str, InlineKeyboardMarkup]:
+    vid = item["id"]
+    watch_url = f"{BASE_URL}/watch/{vid}"
+    audio_tag = "Yes" if item["hasAudio"] else "No"
+    text = (
+        f"<b>{_esc(item['title'])}</b>\n"
+        "<blockquote>"
+        f"<b>ID:</b> <code>{vid}</code>\n"
+        f"<b>Style:</b> <code>{_esc(item['style'])}</code>\n"
+        f"<b>Audio:</b> <code>{audio_tag}</code>\n"
+        f"<b>Grid:</b> <code>{item['cols']}x{item['rows']}</code> · <code>{item['duration']:.1f}s</code>\n"
+        f"<b>Size:</b> <code>{_esc(_format_size(item['sizeKB']))}</code>\n"
+        f"<b>Created:</b> <code>{_esc(item['createdAt'] or 'Unknown')}</code>\n"
+        f"<b>Link:</b> {_esc(watch_url)}"
+        "</blockquote>"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    if is_public_https(BASE_URL):
+        rows.append([InlineKeyboardButton("Open Live ASCII", url=watch_url)])
+
+    edit_row = [InlineKeyboardButton("Rename", callback_data=f"ren:{vid}")]
+    if item["mode"] == "bw":
+        edit_row.append(InlineKeyboardButton("Change Color", callback_data=f"tint:{vid}"))
+    rows.append(edit_row)
+    rows.append(
+        [
+            InlineKeyboardButton("Delete", callback_data=f"del:{vid}"),
+            InlineKeyboardButton("Back to Library", callback_data="panel:list"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _build_style_picker(job_id: str, title: str) -> tuple[str, InlineKeyboardMarkup]:
+    display_title = _esc(title or "Untitled Video")
+    text = (
+        "<b>Choose ASCII Style</b>\n"
+        f"<blockquote><b>Clip:</b> {display_title}\n"
+        "Original Color keeps the video's RGB palette. Mono styles let you switch colors anytime later.</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Original Color ASCII", callback_data=f"st:color:{job_id}")],
+            [
+                InlineKeyboardButton("Classic White", callback_data=f"st:white:{job_id}"),
+                InlineKeyboardButton("Matrix Green", callback_data=f"st:green:{job_id}"),
+            ],
+            [
+                InlineKeyboardButton("Cyber Cyan", callback_data=f"st:cyan:{job_id}"),
+                InlineKeyboardButton("Amber CRT", callback_data=f"st:amber:{job_id}"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+# ---------- Flask Routes ----------
 
 @web_app.get("/watch/<video_id>")
 def watch_video(video_id: str):
@@ -1273,7 +1767,15 @@ def watch_video(video_id: str):
         abort(404)
     if not (OUTPUT_DIR / video_id / "meta.json").exists():
         abort(404)
-    return render_template_string(WATCH_TEMPLATE, video_id=video_id)
+    html_body = render_template_string(WATCH_TEMPLATE, video_id=video_id)
+    return (
+        html_body,
+        200,
+        {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @web_app.get("/data/<video_id>/<filename>")
@@ -1287,25 +1789,30 @@ def serve_data(video_id: str, filename: str):
     if filename == "meta.json":
         mime = "application/json"
         conditional = False
+        max_age = 60
     elif filename == "frames.bin.gz":
         mime = "application/octet-stream"
         conditional = False
+        max_age = 86400
     else:
         mime = "audio/mp4"
         conditional = True
+        max_age = 86400
 
     return send_from_directory(
         target_dir,
         filename,
         mimetype=mime,
         conditional=conditional,
-        max_age=86400,
+        max_age=max_age,
     )
 
 
 def run_web_server():
     web_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
 
+
+# ---------- Safe Telegram Helpers ----------
 
 async def safe_answer(query, text: str | None = None, show_alert: bool = False) -> None:
     try:
@@ -1320,11 +1827,17 @@ async def safe_edit(
     reply_markup=None,
     fallback_chat_id: int | None = None,
     bot=None,
+    parse_mode: str = ParseMode.HTML,
 ) -> None:
     if message is not None:
         for attempt in range(3):
             try:
-                await message.edit_text(text, reply_markup=reply_markup)
+                await message.edit_text(
+                    text,
+                    reply_markup=reply_markup,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
+                )
                 return
             except BadRequest as exc:
                 if "not modified" in str(exc).lower():
@@ -1340,28 +1853,33 @@ async def safe_edit(
                 chat_id=fallback_chat_id,
                 text=text,
                 reply_markup=reply_markup,
+                parse_mode=parse_mode,
+                disable_web_page_preview=True,
             )
         except TelegramError as exc:
             print(f"Failed to send fallback message: {exc}")
 
 
-async def send_hosted_list(bot, chat_id: int, heading: str) -> None:
-    items = list_local_items()
-    if not items:
+async def _deny_user(update: Update) -> None:
+    if update.callback_query:
+        await safe_answer(update.callback_query, "Access denied.", show_alert=True)
+    elif update.message:
         try:
-            await bot.send_message(
-                chat_id=chat_id, text=f"{heading}\nNo hosted animations yet."
-            )
-        except TelegramError as exc:
-            print(f"Failed to send empty list: {exc}")
-        return
+            await update.message.reply_text("Access denied.")
+        except TelegramError:
+            pass
 
-    for text, markup in _build_list_chunks(items, heading):
-        try:
-            await bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
-        except TelegramError as exc:
-            print(f"Failed to send list chunk: {exc}")
 
+async def _cancel_run_delayed(delay_sec: float) -> None:
+    await asyncio.sleep(delay_sec)
+    try:
+        await asyncio.to_thread(gh_cancel_current_run)
+    except Exception as exc:
+        print(f"Cancel API call failed ({exc}); stopping process.")
+        os._exit(0)
+
+
+# ---------- Startup ----------
 
 async def on_startup(app) -> None:
     try:
@@ -1372,50 +1890,62 @@ async def on_startup(app) -> None:
             await app.bot.send_message(
                 chat_id=ADMIN_ID,
                 text=(
-                    f"Bot is online, but failed to access {STORE_CHAT_ID}:\n{exc}\n\n"
-                    f"Make sure the bot is an admin in {STORE_CHAT_ID} with "
-                    f"Post, Edit, and Delete Messages permissions."
+                    "<b>Bot Online (Store Error)</b>\n"
+                    f"<blockquote>Could not access <code>{_esc(STORE_CHAT_ID)}</code>:\n"
+                    f"<code>{_esc(exc)}</code>\n\n"
+                    "Confirm admin permissions: Post, Edit, and Delete Messages.</blockquote>"
                 ),
+                parse_mode=ParseMode.HTML,
             )
         except TelegramError:
             pass
         return
 
-    if restored:
-        heading = (
-            f"Bot restarted! Auto-restored {len(restored)} hosted animation(s) from {STORE_CHAT_ID}.\n"
-            f"Active server: {BASE_URL}"
+    dash_text, dash_kb = await _build_dashboard()
+    header = (
+        f"<b>Auto-Restored {len(restored)} Animation(s)</b>\n"
+        if restored
+        else "<b>ASCII Studio Ready</b>\n"
+    )
+    if skipped:
+        header += f"<i>Skipped {len(skipped)} invalid/missing entry(s).</i>\n"
+
+    try:
+        await app.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=header + dash_text,
+            reply_markup=dash_kb,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
         )
-        if skipped:
-            heading += f"\nSkipped {len(skipped)} missing/invalid entry(s)."
-        await send_hosted_list(app.bot, ADMIN_ID, heading)
-    else:
-        note = f" (skipped {len(skipped)} missing/invalid entry(s))" if skipped else ""
+    except TelegramError as exc:
+        print(f"Startup notification skipped: {exc}")
+
+    if restored:
+        lib_text, lib_kb = _build_library_page(0)
         try:
             await app.bot.send_message(
                 chat_id=ADMIN_ID,
-                text=(
-                    f"Bot is online and connected to {STORE_CHAT_ID}.{note}\n"
-                    f"Server: {BASE_URL}\n"
-                    f"No previously hosted animations found."
-                ),
+                text=lib_text,
+                reply_markup=lib_kb,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
             )
         except TelegramError as exc:
-            print(f"Startup notification skipped: {exc}")
+            print(f"Restored library message skipped: {exc}")
 
 
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+# ---------- Commands ----------
+
+async def panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     if not is_admin(update.effective_user.id if update.effective_user else None):
-        await update.message.reply_text("This bot is restricted to the owner.")
+        await _deny_user(update)
         return
+    text, kb = await _build_dashboard()
     await update.message.reply_text(
-        f"Send me any video (under 20 MB).\n"
-        f"It will be stored in {STORE_CHAT_ID} with audio and auto-restored on every restart until you delete it.\n\n"
-        "Commands:\n"
-        "/list - View all hosted animations and live links\n"
-        "/delete <id> - Remove an animation from hosting and the channel"
+        text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True
     )
 
 
@@ -1423,44 +1953,162 @@ async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     if not is_admin(update.effective_user.id if update.effective_user else None):
-        await update.message.reply_text("This bot is restricted to the owner.")
+        await _deny_user(update)
         return
-    await send_hosted_list(context.bot, update.message.chat_id, "Hosted ASCII Animations:")
+    text, kb = _build_library_page(0)
+    await update.message.reply_text(
+        text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+    )
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    if not is_admin(update.effective_user.id if update.effective_user else None):
+        await _deny_user(update)
+        return
+    items = list_local_items()
+    total_kb = sum(i["sizeKB"] for i in items)
+    usage = shutil.disk_usage("/")
+    free_gb = usage.free / (1024 ** 3)
+    total_gb = usage.total / (1024 ** 3)
+    paused = await asyncio.to_thread(gh_is_paused)
+    guard = "Paused" if paused is True else ("Armed" if paused is False else "Local / Unknown")
+
+    text = (
+        "<b>System Status</b>\n"
+        "<blockquote>"
+        f"<b>Uptime:</b> <code>{_esc(_format_uptime())}</code>\n"
+        f"<b>Hosted Clips:</b> <code>{len(items)}</code>\n"
+        f"<b>Hosted Size:</b> <code>{_esc(_format_size(total_kb))}</code>\n"
+        f"<b>Disk Free:</b> <code>{free_gb:.1f} GB / {total_gb:.1f} GB</code>\n"
+        f"<b>Auto-Restart:</b> <code>{guard}</code>\n"
+        f"<b>Active Run:</b> <code>{_esc(GITHUB_RUN_ID or 'local')}</code>"
+        "</blockquote>"
+    )
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def rename_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    if not is_admin(update.effective_user.id if update.effective_user else None):
+        await _deny_user(update)
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "Usage: <code>/rename &lt;id&gt; &lt;new title&gt;</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    video_id = context.args[0].strip().lower()
+    if not ID_PATTERN.match(video_id):
+        await update.message.reply_text("Invalid animation ID.")
+        return
+    new_title = re.sub(r"\s+", " ", " ".join(context.args[1:])).strip()[:40]
+    ok = await store_update_fields(context.bot, video_id, title=new_title)
+    if ok:
+        await update.message.reply_text(
+            f"Renamed <code>{video_id}</code> to <b>{_esc(new_title)}</b>.",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await update.message.reply_text("Animation not found.")
 
 
 async def delete_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     if not is_admin(update.effective_user.id if update.effective_user else None):
-        await update.message.reply_text("This bot is restricted to the owner.")
+        await _deny_user(update)
         return
     if not context.args:
-        await update.message.reply_text("Usage: /delete <video_id>\nCheck IDs with /list.")
+        await update.message.reply_text(
+            "Usage: <code>/delete &lt;id&gt;</code>", parse_mode=ParseMode.HTML
+        )
         return
-
     video_id = context.args[0].strip().lower()
     if not ID_PATTERN.match(video_id):
-        await update.message.reply_text("Invalid video ID.")
+        await update.message.reply_text("Invalid animation ID.")
         return
-
     try:
         removed, detail = await store_delete(context.bot, video_id)
     except Exception as exc:
-        await update.message.reply_text(f"Delete failed: {exc}")
+        await update.message.reply_text(f"Delete failed: <code>{_esc(exc)}</code>", parse_mode=ParseMode.HTML)
         return
-
     if removed:
-        await update.message.reply_text(f"Deleted {video_id} ({detail}).")
+        await update.message.reply_text(_esc(detail), parse_mode=ParseMode.HTML)
     else:
-        await update.message.reply_text(f"Animation {video_id} was not found.")
+        await update.message.reply_text("Animation not found.")
 
+
+async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    if not is_admin(update.effective_user.id if update.effective_user else None):
+        await _deny_user(update)
+        return
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Confirm Stop", callback_data="act:stopok"),
+                InlineKeyboardButton("Cancel", callback_data="act:stopno"),
+            ]
+        ]
+    )
+    await update.message.reply_text(
+        "<b>Stop Action?</b>\n"
+        "<blockquote>This stops the running GitHub Action and pauses auto-restart "
+        "until you manually run <code>main.yml</code> again.</blockquote>",
+        reply_markup=kb,
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def restart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    if not is_admin(update.effective_user.id if update.effective_user else None):
+        await _deny_user(update)
+        return
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Confirm Restart", callback_data="act:restartok"),
+                InlineKeyboardButton("Cancel", callback_data="act:restartno"),
+            ]
+        ]
+    )
+    await update.message.reply_text(
+        "<b>Restart Action?</b>\n"
+        "<blockquote>Triggers a fresh runner and replaces this one. "
+        "Your hosted animations will auto-restore with new live links.</blockquote>",
+        reply_markup=kb,
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    uid = update.effective_user.id if update.effective_user else None
+    if not is_admin(uid):
+        await _deny_user(update)
+        return
+    if PENDING_RENAME.pop(uid, None):
+        await update.message.reply_text("Rename cancelled.")
+    else:
+        await update.message.reply_text("Nothing to cancel.")
+
+
+# ---------- Media & Text Handlers ----------
 
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
     if message is None:
         return
     if not is_admin(update.effective_user.id if update.effective_user else None):
-        await message.reply_text("This bot is restricted to the owner.")
+        await _deny_user(update)
         return
 
     media = message.video or message.document
@@ -1469,14 +2117,16 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if media.file_size and media.file_size > MAX_DOWNLOAD_BYTES:
         await message.reply_text(
-            "Telegram Bot API only allows downloading files up to 20 MiB. "
-            "Please send a smaller or compressed video."
+            "<b>File too large.</b> Telegram Bot API limits downloads to <code>20 MiB</code>.",
+            parse_mode=ParseMode.HTML,
         )
         return
 
     status = None
     try:
-        status = await message.reply_text("Downloading video...")
+        status = await message.reply_text(
+            "<i>Downloading video...</i>", parse_mode=ParseMode.HTML
+        )
     except (TimedOut, NetworkError):
         pass
 
@@ -1502,7 +2152,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not downloaded:
         await safe_edit(
             status,
-            f"Download failed: {last_exc}",
+            f"<b>Download failed</b>\n<code>{_esc(last_exc)}</code>",
             fallback_chat_id=message.chat_id,
             bot=context.bot,
         )
@@ -1510,9 +2160,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     raw_title = (message.caption or getattr(media, "file_name", None) or "").strip()
     if raw_title:
-        raw_title = re.sub(r"\s+", " ", raw_title.splitlines()[0].strip())
-        if len(raw_title) > 40:
-            raw_title = raw_title[:37] + "..."
+        raw_title = re.sub(r"\s+", " ", raw_title.splitlines()[0].strip())[:40]
 
     PENDING_JOBS[job_id] = {
         "path": str(input_path),
@@ -1520,74 +2168,112 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "title": raw_title,
     }
 
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("B&W ASCII", callback_data=f"bw:{job_id}"),
-                InlineKeyboardButton("Color ASCII", callback_data=f"color:{job_id}"),
-            ]
-        ]
-    )
+    text, kb = _build_style_picker(job_id, raw_title)
     await safe_edit(
         status,
-        "Choose a style:",
-        reply_markup=keyboard,
+        text,
+        reply_markup=kb,
         fallback_chat_id=message.chat_id,
         bot=context.bot,
     )
 
 
+async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    if message is None or not message.text:
+        return
+    uid = update.effective_user.id if update.effective_user else None
+    if not is_admin(uid):
+        await _deny_user(update)
+        return
+
+    target_id = PENDING_RENAME.pop(uid, None)
+    if not target_id:
+        return
+
+    new_title = re.sub(r"\s+", " ", message.text).strip()[:40]
+    if not new_title:
+        await message.reply_text("Empty title ignored.")
+        return
+
+    ok = await store_update_fields(context.bot, target_id, title=new_title)
+    if not ok:
+        await message.reply_text("Animation not found.")
+        return
+
+    item = load_local_item(target_id)
+    if item:
+        text, kb = _build_item_card(item)
+        await message.reply_text(
+            f"<i>Title updated.</i>\n{text}",
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+
+# ---------- Callback Handlers ----------
+
 async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if query is None or not query.data:
         return
-
     if not is_admin(query.from_user.id):
-        await safe_answer(query, "This bot is restricted to the owner.", show_alert=True)
+        await _deny_user(update)
         return
 
     await safe_answer(query)
     chat_id = query.message.chat_id if query.message else query.from_user.id
+    _, preset_key, job_id = query.data.split(":", 2)
 
-    mode, job_id = query.data.split(":", 1)
+    preset = STYLE_PRESETS.get(preset_key)
     job = PENDING_JOBS.get(job_id)
-    if not job:
+    if not job or not preset:
         await safe_edit(
             query.message,
-            "This job has expired or has already been processed.",
+            "This upload request has expired.",
             fallback_chat_id=chat_id,
             bot=context.bot,
         )
         return
 
     PENDING_JOBS.pop(job_id, None)
+    preset_label, mode, tint = preset
     input_path = job["path"]
     video_id = uuid.uuid4().hex[:10]
     output_dir = OUTPUT_DIR / video_id
-    title = job.get("title") or f"{mode.upper()} {video_id}"
+    title = job.get("title") or f"{preset_label} {video_id[:4]}"
 
-    label = "B&W ASCII" if mode == "bw" else "Color ASCII"
     await safe_edit(
         query.message,
-        f"Converting to {label}... please wait.",
+        f"<i>Rendering <b>{_esc(preset_label)}</b>... please wait.</i>",
         fallback_chat_id=chat_id,
         bot=context.bot,
     )
 
     t0 = time.perf_counter()
     try:
-        meta = await asyncio.to_thread(
+        raw_meta = await asyncio.to_thread(
             convert_video_to_ascii_web, input_path, str(output_dir), mode
         )
-        meta["videoId"] = video_id
-        meta["title"] = title
-        meta["createdAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        (output_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        if mode == "bw" and tint:
+            raw_meta["tint"] = tint
+        created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        admin_meta = {
+            "videoId": video_id,
+            "title": title,
+            "mode": mode,
+            "tint": tint if mode == "bw" else None,
+            "hasAudio": bool(raw_meta.get("hasAudio")),
+            "sizeKB": float(raw_meta.get("sizeKB", 0)),
+            "createdAt": created_at,
+        }
+        _write_split_meta(output_dir, raw_meta, admin_meta)
     except Exception as exc:
         shutil.rmtree(output_dir, ignore_errors=True)
         await safe_edit(
             query.message,
-            f"Conversion error: {exc}",
+            f"<b>Conversion error</b>\n<code>{_esc(exc)}</code>",
             fallback_chat_id=chat_id,
             bot=context.bot,
         )
@@ -1598,59 +2284,198 @@ async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     elapsed = time.perf_counter() - t0
     try:
-        await store_save(
-            context.bot,
-            video_id,
-            output_dir,
-            title,
-            mode,
-            meta["sizeKB"],
-            meta["createdAt"],
-        )
-        backup_note = f"Saved to {STORE_CHAT_ID} (auto-restores on restart)."
+        await store_save(context.bot, video_id, output_dir, admin_meta)
+        backup_line = "Synced to store channel (auto-restores on restart)"
     except Exception as exc:
-        backup_note = (
-            f"Warning: channel backup to {STORE_CHAT_ID} failed ({exc}). "
-            "Hosted locally for this run only."
-        )
+        backup_line = f"Local only — store sync failed: {_esc(exc)}"
 
-    audio_note = "with audio" if meta.get("hasAudio") else "no audio"
     print(
-        f"Converted {video_id} ({label}, {audio_note}): {meta['cols']}x{meta['rows']}, "
-        f"{meta['frameCount']} frames, {meta['sizeKB']} KB in {elapsed:.2f}s"
+        f"Converted {video_id} ({preset_label}): {raw_meta['cols']}x{raw_meta['rows']}, "
+        f"{raw_meta['frameCount']} frames, {admin_meta['sizeKB']} KB in {elapsed:.2f}s"
     )
 
     watch_url = f"{BASE_URL}/watch/{video_id}"
+    audio_note = "Yes" if admin_meta["hasAudio"] else "No"
     msg = (
-        f"Ready ({label}, {audio_note}) - {title}\n"
-        f"ID: {video_id}\n"
-        f"{watch_url}\n"
-        f"{backup_note}"
+        f"<b>Ready — {_esc(title)}</b>\n"
+        "<blockquote>"
+        f"<b>Style:</b> <code>{_esc(preset_label)}</code>\n"
+        f"<b>Audio:</b> <code>{audio_note}</code> · <b>Time:</b> <code>{elapsed:.1f}s</code>\n"
+        f"<b>Size:</b> <code>{_esc(_format_size(admin_meta['sizeKB']))}</code> · <b>ID:</b> <code>{video_id}</code>\n"
+        f"<b>Link:</b> {_esc(watch_url)}\n"
+        f"<b>Backup:</b> {backup_line}"
+        "</blockquote>"
     )
 
-    row: list[InlineKeyboardButton] = []
+    rows: list[list[InlineKeyboardButton]] = []
     if is_public_https(BASE_URL):
-        row.append(InlineKeyboardButton("Open ASCII", url=watch_url))
-    row.append(InlineKeyboardButton("Delete", callback_data=f"del:{video_id}"))
+        rows.append([InlineKeyboardButton("Open Live ASCII", url=watch_url)])
+    rows.append(
+        [
+            InlineKeyboardButton("Manage", callback_data=f"item:{video_id}"),
+            InlineKeyboardButton("Delete", callback_data=f"del:{video_id}"),
+        ]
+    )
 
     await safe_edit(
         query.message,
         msg,
-        reply_markup=InlineKeyboardMarkup([row]),
+        reply_markup=InlineKeyboardMarkup(rows),
         fallback_chat_id=chat_id,
         bot=context.bot,
     )
+
+
+async def handle_panel_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    if not is_admin(query.from_user.id):
+        await _deny_user(update)
+        return
+
+    await safe_answer(query)
+    chat_id = query.message.chat_id if query.message else query.from_user.id
+
+    if query.data.startswith("page:"):
+        page = int(query.data.split(":", 1)[1])
+        text, kb = _build_library_page(page)
+        await safe_edit(query.message, text, reply_markup=kb, fallback_chat_id=chat_id, bot=context.bot)
+        return
+
+    action = query.data.split(":", 1)[1]
+    if action == "home":
+        text, kb = await _build_dashboard()
+        await safe_edit(query.message, text, reply_markup=kb, fallback_chat_id=chat_id, bot=context.bot)
+    elif action == "list":
+        text, kb = _build_library_page(0)
+        await safe_edit(query.message, text, reply_markup=kb, fallback_chat_id=chat_id, bot=context.bot)
+    elif action == "upload":
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Back to Panel", callback_data="panel:home")]])
+        await safe_edit(
+            query.message,
+            "<b>Upload Tips</b>\n"
+            "<blockquote>"
+            "• Send any video under <code>20 MiB</code> (caption becomes the title).\n"
+            "• Clips over <code>60s</code> are trimmed to the first 60s.\n"
+            "• Pick <b>Original Color</b> for RGB or any mono preset to recolor later.\n"
+            "• Audio plays right after the scatter-swirl intro finishes."
+            "</blockquote>",
+            reply_markup=kb,
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
+    elif action == "clean":
+        async with STORE_LOCK:
+            try:
+                await _ensure_index_loaded_locked(context.bot)
+                if not _STORE_INDEX:
+                    res = await _remove_index_from_channel_locked(context.bot)
+                    msg = f"<b>Index Cleanup</b>\n<blockquote>{_esc(res)}.</blockquote>"
+                else:
+                    msg = (
+                        "<b>Index Cleanup</b>\n"
+                        f"<blockquote>Store still holds <code>{len(_STORE_INDEX)}</code> active animation(s). "
+                        "Index is kept until all are deleted.</blockquote>"
+                    )
+            except Exception as exc:
+                msg = f"<b>Cleanup failed</b>\n<code>{_esc(exc)}</code>"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Back to Panel", callback_data="panel:home")]])
+        await safe_edit(query.message, msg, reply_markup=kb, fallback_chat_id=chat_id, bot=context.bot)
+
+
+async def handle_item_manage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    if not is_admin(query.from_user.id):
+        await _deny_user(update)
+        return
+
+    await safe_answer(query)
+    chat_id = query.message.chat_id if query.message else query.from_user.id
+    action, video_id = query.data.split(":", 1)
+    item = load_local_item(video_id)
+    if not item:
+        await safe_edit(
+            query.message,
+            "Animation not found.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Library", callback_data="panel:list")]]),
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
+        return
+
+    if action == "item":
+        text, kb = _build_item_card(item)
+        await safe_edit(query.message, text, reply_markup=kb, fallback_chat_id=chat_id, bot=context.bot)
+    elif action == "ren":
+        PENDING_RENAME[query.from_user.id] = video_id
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data=f"item:{video_id}")]])
+        await safe_edit(
+            query.message,
+            f"<b>Rename {_esc(item['title'])}</b>\n"
+            "<blockquote>Reply with the new title (max 40 chars), or send <code>/cancel</code>.</blockquote>",
+            reply_markup=kb,
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
+    elif action == "tint":
+        if item["mode"] != "bw":
+            await safe_answer(query, "Tint only applies to Mono animations.", show_alert=True)
+            return
+        rows = [
+            [
+                InlineKeyboardButton("White", callback_data=f"stint:white:{video_id}"),
+                InlineKeyboardButton("Green", callback_data=f"stint:green:{video_id}"),
+                InlineKeyboardButton("Cyan", callback_data=f"stint:cyan:{video_id}"),
+            ],
+            [
+                InlineKeyboardButton("Amber", callback_data=f"stint:amber:{video_id}"),
+                InlineKeyboardButton("Rose", callback_data=f"stint:rose:{video_id}"),
+                InlineKeyboardButton("Violet", callback_data=f"stint:violet:{video_id}"),
+            ],
+            [InlineKeyboardButton("Back", callback_data=f"item:{video_id}")],
+        ]
+        await safe_edit(
+            query.message,
+            f"<b>Pick Color — {_esc(item['title'])}</b>\n"
+            "<blockquote>Updates instantly without re-uploading.</blockquote>",
+            reply_markup=InlineKeyboardMarkup(rows),
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
+
+
+async def handle_tint_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    if not is_admin(query.from_user.id):
+        await _deny_user(update)
+        return
+
+    _, tint_key, video_id = query.data.split(":", 2)
+    tint_info = TINT_PRESETS.get(tint_key)
+    if not tint_info:
+        await safe_answer(query, "Invalid color.", show_alert=True)
+        return
+
+    label, hex_val = tint_info
+    await safe_answer(query, f"Updated to {label}")
+    await store_update_fields(context.bot, video_id, tint=hex_val)
+    item = load_local_item(video_id)
+    if item:
+        text, kb = _build_item_card(item)
+        await safe_edit(query.message, text, reply_markup=kb)
 
 
 async def handle_delete_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if query is None or not query.data:
         return
-
     if not is_admin(query.from_user.id):
-        await safe_answer(
-            query, "Only the owner can delete hosted animations.", show_alert=True
-        )
+        await _deny_user(update)
         return
 
     action, video_id = query.data.split(":", 1)
@@ -1658,40 +2483,156 @@ async def handle_delete_action(update: Update, context: ContextTypes.DEFAULT_TYP
     chat_id = query.message.chat_id if query.message else query.from_user.id
 
     if action == "del":
+        item = load_local_item(video_id)
+        name = item["title"] if item else video_id
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton(
-                        "Confirm Delete", callback_data=f"delok:{video_id}"
-                    ),
+                    InlineKeyboardButton("Confirm Delete", callback_data=f"delok:{video_id}"),
                     InlineKeyboardButton("Cancel", callback_data=f"delno:{video_id}"),
                 ]
             ]
         )
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=f"Permanently delete animation {video_id} from hosting and {STORE_CHAT_ID}?",
-                reply_markup=kb,
-            )
-        except TelegramError as exc:
-            print(f"Failed to send delete confirmation: {exc}")
+        await safe_edit(
+            query.message,
+            f"<b>Delete {_esc(name)}?</b>\n"
+            f"<blockquote>ID: <code>{video_id}</code>\nRemoves it from hosting and the store channel.</blockquote>",
+            reply_markup=kb,
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
         return
 
     if action == "delno":
-        await safe_edit(query.message, f"Deletion cancelled for {video_id}.")
+        item = load_local_item(video_id)
+        if item:
+            text, kb = _build_item_card(item)
+            await safe_edit(query.message, text, reply_markup=kb, fallback_chat_id=chat_id, bot=context.bot)
+        else:
+            await safe_edit(query.message, "Deletion cancelled.")
         return
 
     try:
         removed, detail = await store_delete(context.bot, video_id)
     except Exception as exc:
-        await safe_edit(query.message, f"Delete failed for {video_id}: {exc}")
+        await safe_edit(
+            query.message,
+            f"<b>Delete failed</b>\n<code>{_esc(exc)}</code>",
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
         return
 
-    if removed:
-        await safe_edit(query.message, f"Deleted {video_id} ({detail}).")
-    else:
-        await safe_edit(query.message, f"Animation {video_id} was already removed.")
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Library", callback_data="panel:list"),
+                InlineKeyboardButton("Panel", callback_data="panel:home"),
+            ]
+        ]
+    )
+    msg = _esc(detail) if removed else "Animation was already removed."
+    await safe_edit(query.message, f"<b>Done</b>\n<blockquote>{msg}</blockquote>", reply_markup=kb)
+
+
+async def handle_action_control(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    if not is_admin(query.from_user.id):
+        await _deny_user(update)
+        return
+
+    await safe_answer(query)
+    action = query.data.split(":", 1)[1]
+
+    if action == "stop":
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("Confirm Stop", callback_data="act:stopok"),
+                    InlineKeyboardButton("Cancel", callback_data="act:stopno"),
+                ]
+            ]
+        )
+        await safe_edit(
+            query.message,
+            "<b>Stop Running Action?</b>\n"
+            "<blockquote>This stops the active workflow and sets a pause flag so "
+            "<code>autocratic.yml</code> will not auto-restart it until you start "
+            "<code>main.yml</code> again from GitHub Actions.</blockquote>",
+            reply_markup=kb,
+        )
+        return
+
+    if action == "stopno" or action == "restartno":
+        text, kb = await _build_dashboard()
+        await safe_edit(query.message, text, reply_markup=kb)
+        return
+
+    if action == "stopok":
+        if not github_control_enabled():
+            await safe_edit(
+                query.message,
+                "<b>Stop Unavailable</b>\n<blockquote>GitHub Actions variables are missing in this environment.</blockquote>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Panel", callback_data="panel:home")]]),
+            )
+            return
+        try:
+            await asyncio.to_thread(gh_set_paused)
+        except Exception as exc:
+            await safe_edit(
+                query.message,
+                f"<b>Could Not Pause Auto-Restart</b>\n<blockquote><code>{_esc(exc)}</code></blockquote>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Panel", callback_data="panel:home")]]),
+            )
+            return
+
+        await safe_edit(
+            query.message,
+            "<b>Action Stopping</b>\n"
+            "<blockquote>Auto-restart is paused. Cancelling run "
+            f"<code>{_esc(GITHUB_RUN_ID or 'current')}</code> now.\n"
+            "Start <code>main.yml</code> in GitHub Actions anytime to resume.</blockquote>",
+        )
+        asyncio.create_task(_cancel_run_delayed(1.2))
+        return
+
+    if action == "restart":
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("Confirm Restart", callback_data="act:restartok"),
+                    InlineKeyboardButton("Cancel", callback_data="act:restartno"),
+                ]
+            ]
+        )
+        await safe_edit(
+            query.message,
+            "<b>Restart Running Action?</b>\n"
+            "<blockquote>Triggers a fresh runner and replaces this one. "
+            "Your hosted animations will auto-restore with new live links.</blockquote>",
+            reply_markup=kb,
+        )
+        return
+
+    if action == "restartok":
+        try:
+            await asyncio.to_thread(gh_dispatch_restart)
+        except Exception as exc:
+            await safe_edit(
+                query.message,
+                f"<b>Restart Failed</b>\n<blockquote><code>{_esc(exc)}</code></blockquote>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Panel", callback_data="panel:home")]]),
+            )
+            return
+
+        await safe_edit(
+            query.message,
+            "<b>Restart Dispatched</b>\n"
+            "<blockquote>A fresh runner is starting now. You will receive a new Control Panel "
+            "and updated live links once it boots.</blockquote>",
+        )
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1722,23 +2663,48 @@ def main() -> None:
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler(["start", "panel"], panel_cmd))
     app.add_handler(CommandHandler("list", list_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("rename", rename_cmd))
     app.add_handler(CommandHandler("delete", delete_cmd))
+    app.add_handler(CommandHandler("stop", stop_cmd))
+    app.add_handler(CommandHandler("restart", restart_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
+
     app.add_handler(
         MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video)
     )
     app.add_handler(
-        CallbackQueryHandler(handle_style_choice, pattern=r"^(bw|color):[a-f0-9]{8}$")
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input)
     )
     app.add_handler(
         CallbackQueryHandler(
-            handle_delete_action, pattern=r"^(del|delok|delno):[a-f0-9]{10}$"
+            handle_style_choice, pattern=r"^st:(color|white|green|cyan|amber):[a-f0-9]{8}$"
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(handle_panel_action, pattern=r"^(panel:(home|list|clean|upload)|page:\d+)$")
+    )
+    app.add_handler(
+        CallbackQueryHandler(handle_item_manage, pattern=r"^(item|ren|tint):[a-f0-9]{10}$")
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_tint_choice, pattern=r"^stint:(white|green|cyan|amber|rose|violet):[a-f0-9]{10}$"
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(handle_delete_action, pattern=r"^(del|delok|delno):[a-f0-9]{10}$")
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_action_control, pattern=r"^act:(stop|stopok|stopno|restart|restartok|restartno)$"
         )
     )
     app.add_error_handler(error_handler)
 
-    print(f"Bot running! Store: {STORE_CHAT_ID} | Web server: {BASE_URL} (port {PORT})")
+    print(f"ASCII Studio running | Store: {STORE_CHAT_ID} | Web: {BASE_URL} (port {PORT})")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
