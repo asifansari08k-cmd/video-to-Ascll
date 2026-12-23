@@ -32,7 +32,7 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Standard Telegram Bot API limit (20 MB)
 ID_PATTERN = re.compile(r"^[a-f0-9]{10}$")
-ALLOWED_FILES = {"meta.json", "frames.bin.gz", "audio.m4a"}
+ALLOWED_FILES = {"meta.json", "frames.bin.gz"}
 
 PENDING_JOBS: dict[str, dict[str, str]] = {}
 
@@ -42,10 +42,16 @@ WATCH_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-  <title>ASCII Live</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>ASCII</title>
   <style>
-    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
     html, body {
       margin: 0;
       padding: 0;
@@ -53,54 +59,22 @@ WATCH_TEMPLATE = """<!doctype html>
       height: 100%;
       overflow: hidden;
       background: #000;
-      color: #f5f5f5;
-      font-family: "Courier New", "Liberation Mono", "DejaVu Sans Mono", monospace;
-      user-select: none;
+      overscroll-behavior: none;
+      touch-action: none;
+      position: fixed;
+      inset: 0;
     }
     canvas {
       display: block;
       width: 100vw;
       height: 100dvh;
       background: #000;
-      cursor: pointer;
+      touch-action: none;
     }
-    #loader {
-      position: fixed;
-      inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: #000;
-      color: #cfcfcf;
-      font-size: 13px;
-      letter-spacing: 0.08em;
-      pointer-events: none;
-      transition: opacity 0.25s ease;
-    }
-    #loader.hidden { opacity: 0; }
-    #hint {
-      position: fixed;
-      bottom: max(14px, env(safe-area-inset-bottom));
-      left: 50%;
-      transform: translateX(-50%);
-      font-size: 11px;
-      letter-spacing: 0.06em;
-      color: rgba(255, 255, 255, 0.42);
-      background: rgba(0, 0, 0, 0.45);
-      padding: 4px 10px;
-      border-radius: 999px;
-      pointer-events: none;
-      opacity: 0;
-      transition: opacity 0.35s ease;
-      white-space: nowrap;
-    }
-    #hint.show { opacity: 1; }
   </style>
 </head>
 <body>
   <canvas id="stage"></canvas>
-  <div id="loader">initializing ascii_</div>
-  <div id="hint"></div>
 
   <script>
     const VIDEO_ID = {{ video_id | tojson }};
@@ -109,21 +83,43 @@ WATCH_TEMPLATE = """<!doctype html>
   <script>
     (function () {
       const FONT_FAMILY = '"Courier New", "Liberation Mono", "DejaVu Sans Mono", monospace';
-      const INTRO_MS = 2300;
-      const HOLD_MS = 280;
+      const AMBIENT_CHARS = ":-=+*#%@";
+
+      // Block page zoom, context menu, text selection, drag, and save shortcuts
+      document.addEventListener("contextmenu", (e) => e.preventDefault());
+      document.addEventListener("selectstart", (e) => e.preventDefault());
+      document.addEventListener("dragstart", (e) => e.preventDefault());
+      document.addEventListener("dblclick", (e) => e.preventDefault());
+      document.addEventListener(
+        "wheel",
+        (e) => {
+          if (e.ctrlKey || e.metaKey) e.preventDefault();
+        },
+        { passive: false }
+      );
+      document.addEventListener(
+        "touchstart",
+        (e) => {
+          if (e.touches.length > 1) e.preventDefault();
+        },
+        { passive: false }
+      );
+      document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+      document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
+      document.addEventListener("gesturechange", (e) => e.preventDefault(), { passive: false });
+      document.addEventListener("gestureend", (e) => e.preventDefault(), { passive: false });
+      document.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && ["+", "-", "=", "0", "s", "S"].includes(e.key)) {
+          e.preventDefault();
+        }
+      });
 
       const canvas = document.getElementById("stage");
       const ctx = canvas.getContext("2d", { alpha: false });
-      const loader = document.getElementById("loader");
-      const hint = document.getElementById("hint");
 
       let meta = null;
       let frameBytes = null;
       let cellCount = 0;
-      let audio = null;
-      let audioUnlocked = false;
-      let soundOn = false;
-      let hintTimer = null;
 
       let cssW = window.innerWidth;
       let cssH = window.innerHeight;
@@ -133,27 +129,31 @@ WATCH_TEMPLATE = """<!doctype html>
       let cellH = 10;
       let ox = 0;
       let oy = 0;
+      let isTrueMono = true;
 
       let atlasCanvas = null;
       let atlasCellW = 1;
       let atlasCellH = 1;
 
+      let ambient = [];
       let particles = [];
       let introFrameIdx = 0;
-      let phase = "load"; // load -> intro -> hold -> play
+      let maxEndMs = 2400;
+      let phase = "boot"; // boot -> intro -> play (continuous autoplay loop)
       let phaseStartMs = 0;
-      let lastTapMs = 0;
+      let lastAmbientMs = performance.now();
 
-      function showHint(text, autoHideMs) {
-        if (!text) {
-          hint.classList.remove("show");
-          return;
-        }
-        hint.textContent = text;
-        hint.classList.add("show");
-        if (hintTimer) clearTimeout(hintTimer);
-        if (autoHideMs > 0) {
-          hintTimer = setTimeout(() => hint.classList.remove("show"), autoHideMs);
+      function spawnAmbient() {
+        const count = Math.min(2600, Math.max(900, Math.floor((cssW * cssH) / 150)));
+        ambient = new Array(count);
+        for (let i = 0; i < count; i++) {
+          ambient[i] = {
+            x: Math.random() * cssW,
+            y: Math.random() * cssH,
+            vx: (Math.random() - 0.5) * 44,
+            vy: (Math.random() - 0.5) * 44,
+            seed: Math.floor(Math.random() * 1000),
+          };
         }
       }
 
@@ -167,11 +167,11 @@ WATCH_TEMPLATE = """<!doctype html>
         atlasCanvas.height = ah;
         const actx = atlasCanvas.getContext("2d");
         actx.font = `bold ${fontPx * dpr}px ${FONT_FAMILY}`;
-        actx.textBaseline = "top";
-        actx.textAlign = "left";
+        actx.textBaseline = "middle";
+        actx.textAlign = "center";
         actx.fillStyle = "#f5f5f5";
-        for (let i = 0; i < meta.chars.length; i++) {
-          actx.fillText(meta.chars[i], i * aw, 0);
+        for (let i = 1; i < meta.chars.length; i++) {
+          actx.fillText(meta.chars[i], i * aw + aw * 0.5, ah * 0.5);
         }
       }
 
@@ -187,8 +187,8 @@ WATCH_TEMPLATE = """<!doctype html>
 
         if (!meta) return;
 
-        const padX = Math.max(4, cssW * 0.015);
-        const padY = Math.max(8, cssH * 0.02);
+        const padX = 2;
+        const padY = 2;
         const availW = Math.max(10, cssW - padX * 2);
         const availH = Math.max(10, cssH - padY * 2);
 
@@ -198,15 +198,19 @@ WATCH_TEMPLATE = """<!doctype html>
         const widthPerPx = mW / basePx;
         const heightPerPx = widthPerPx / meta.cellRatio;
 
-        fontPx = Math.max(3, Math.min(availW / (meta.cols * widthPerPx), availH / (meta.rows * heightPerPx)));
+        fontPx = Math.max(
+          2.5,
+          Math.min(availW / (meta.cols * widthPerPx), availH / (meta.rows * heightPerPx))
+        );
         ctx.font = `bold ${fontPx}px ${FONT_FAMILY}`;
-        ctx.textBaseline = "top";
-        ctx.textAlign = "left";
-
         cellW = ctx.measureText("M").width;
         cellH = cellW / meta.cellRatio;
         ox = (cssW - meta.cols * cellW) * 0.5;
         oy = (cssH - meta.rows * cellH) * 0.5;
+
+        const dotW = ctx.measureText(".").width;
+        const atW = ctx.measureText("@").width;
+        isTrueMono = Math.abs(dotW - atW) < 0.08;
 
         if (meta.mode === "bw") {
           buildGlyphAtlas();
@@ -214,8 +218,8 @@ WATCH_TEMPLATE = """<!doctype html>
 
         for (let i = 0; i < particles.length; i++) {
           const p = particles[i];
-          p.tx = ox + p.col * cellW;
-          p.ty = oy + p.row * cellH;
+          p.tx = ox + (p.col + 0.5) * cellW;
+          p.ty = oy + (p.row + 0.5) * cellH;
         }
       }
 
@@ -249,135 +253,95 @@ WATCH_TEMPLATE = """<!doctype html>
 
       function buildParticles(frameIdx) {
         const base = frameOffset(frameIdx);
-        const visible = [];
         const cols = meta.cols;
+        const cx = cssW * 0.5;
+        const cy = cssH * 0.5;
+        const maxDist = Math.hypot(cx, cy) || 1;
+
+        const out = [];
+        let maxEnd = 0;
+        let ambIdx = 0;
 
         for (let i = 0; i < cellCount; i++) {
           const idx = frameBytes[base + i];
           if (idx === 0) continue;
+
           const row = (i / cols) | 0;
           const col = i - row * cols;
+
+          let sx, sy;
+          if (ambIdx < ambient.length) {
+            sx = ambient[ambIdx].x;
+            sy = ambient[ambIdx].y;
+            ambIdx++;
+          } else {
+            sx = Math.random() * cssW;
+            sy = Math.random() * cssH;
+          }
+
+          const tx = ox + (col + 0.5) * cellW;
+          const ty = oy + (row + 0.5) * cellH;
+          const distNorm = Math.hypot(tx - cx, ty - cy) / maxDist;
+
+          const isMainSwirl = Math.random() < 0.85;
+          const swirlAngle = (isMainSwirl ? 1 : -0.45) * (0.45 + Math.random() * 0.8);
+          const pullStrength = 0.28 + Math.random() * 0.24;
+
+          const delay = Math.random() * 250 + distNorm * 160;
+          const dur = 1550 + Math.random() * 450;
+          if (delay + dur > maxEnd) maxEnd = delay + dur;
+
           let r = 245, g = 245, b = 245;
           if (meta.mode === "color") {
             r = frameBytes[base + cellCount + i];
             g = frameBytes[base + cellCount * 2 + i];
             b = frameBytes[base + cellCount * 3 + i];
           }
-          visible.push({ row, col, idx, r, g, b });
-        }
-
-        const maxParticles = meta.mode === "bw" ? 4200 : 2600;
-        const step = visible.length > maxParticles ? visible.length / maxParticles : 1;
-        const cx = cssW * 0.5;
-        const cy = cssH * 0.5;
-        const maxDist = Math.hypot(cx, cy) || 1;
-        const out = [];
-
-        for (let k = 0; k < visible.length; k += step) {
-          const item = visible[Math.floor(k)];
-          const sx = Math.random() * cssW;
-          const sy = Math.random() * cssH;
-          const tx = ox + item.col * cellW;
-          const ty = oy + item.row * cellH;
-          const dx = tx - sx;
-          const dy = ty - sy;
-          const len = Math.hypot(dx, dy) || 1;
-          const distNorm = Math.hypot(tx - cx, ty - cy) / maxDist;
 
           out.push({
-            row: item.row,
-            col: item.col,
+            row,
+            col,
             sx,
             sy,
             tx,
             ty,
-            nx: -dy / len,
-            ny: dx / len,
-            swirl: (Math.random() - 0.5) * Math.min(cssW, cssH) * 0.24,
-            delay: Math.random() * 340 + distNorm * 220,
-            dur: 1250 + Math.random() * 480,
-            charIdx: item.idx,
+            swirlAngle,
+            pullStrength,
+            delay,
+            dur,
+            charIdx: idx,
             seed: Math.floor(Math.random() * 1000),
-            r: item.r,
-            g: item.g,
-            b: item.b,
-            colorCss: `rgb(${item.r},${item.g},${item.b})`,
+            phase: Math.random() * Math.PI * 2,
+            colorCss: `rgb(${r},${g},${b})`,
           });
         }
+
+        maxEndMs = maxEnd > 0 ? maxEnd : 2200;
         return out;
       }
 
-      function randomizeParticleStarts() {
-        for (let i = 0; i < particles.length; i++) {
-          const p = particles[i];
-          p.sx = Math.random() * cssW;
-          p.sy = Math.random() * cssH;
-          const dx = p.tx - p.sx;
-          const dy = p.ty - p.sy;
-          const len = Math.hypot(dx, dy) || 1;
-          p.nx = -dy / len;
-          p.ny = dx / len;
-          p.swirl = (Math.random() - 0.5) * Math.min(cssW, cssH) * 0.24;
-        }
-      }
+      function renderAmbient(now) {
+        const dt = Math.min(0.05, Math.max(0, (now - lastAmbientMs) / 1000));
+        lastAmbientMs = now;
+        const tick = Math.floor(now / 85);
 
-      function drawFrame(frameIdx) {
-        const base = frameOffset(frameIdx);
-        const cols = meta.cols;
-        const rows = meta.rows;
-        const chars = meta.chars;
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, cssW, cssH);
+        ctx.font = `bold 8px ${FONT_FAMILY}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#ededed";
 
-        if (meta.mode === "bw") {
-          ctx.fillStyle = "#f5f5f5";
-          for (let r = 0; r < rows; r++) {
-            const rowOff = base + r * cols;
-            let line = "";
-            for (let c = 0; c < cols; c++) {
-              line += chars[frameBytes[rowOff + c]];
-            }
-            ctx.fillText(line, ox, oy + r * cellH);
-          }
-          return;
-        }
-
-        const rOff = base + cellCount;
-        const gOff = rOff + cellCount;
-        const bOff = gOff + cellCount;
-
-        for (let r = 0; r < rows; r++) {
-          const rowStart = r * cols;
-          const y = oy + r * cellH;
-          let c = 0;
-          while (c < cols) {
-            const i = rowStart + c;
-            const idx = frameBytes[base + i];
-            if (idx === 0) {
-              c++;
-              continue;
-            }
-            const cr = frameBytes[rOff + i];
-            const cg = frameBytes[gOff + i];
-            const cb = frameBytes[bOff + i];
-            let run = chars[idx];
-            const startC = c;
-            c++;
-            while (c < cols) {
-              const ni = rowStart + c;
-              const nIdx = frameBytes[base + ni];
-              if (
-                nIdx === 0 ||
-                frameBytes[rOff + ni] !== cr ||
-                frameBytes[gOff + ni] !== cg ||
-                frameBytes[bOff + ni] !== cb
-              ) {
-                break;
-              }
-              run += chars[nIdx];
-              c++;
-            }
-            ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
-            ctx.fillText(run, ox + startC * cellW, y);
-          }
+        for (let i = 0; i < ambient.length; i++) {
+          const a = ambient[i];
+          a.x += a.vx * dt;
+          a.y += a.vy * dt;
+          if (a.x < 0) a.x += cssW;
+          else if (a.x > cssW) a.x -= cssW;
+          if (a.y < 0) a.y += cssH;
+          else if (a.y > cssH) a.y -= cssH;
+          const ch = AMBIENT_CHARS[(tick * 7 + a.seed) % AMBIENT_CHARS.length];
+          ctx.fillText(ch, a.x, a.y);
         }
       }
 
@@ -385,29 +349,58 @@ WATCH_TEMPLATE = """<!doctype html>
         ctx.fillStyle = "#000";
         ctx.fillRect(0, 0, cssW, cssH);
 
-        // Soft reveal of complete locked frame during final 350ms
-        if (elapsed > INTRO_MS - 350) {
-          const alpha = Math.min(1, (elapsed - (INTRO_MS - 350)) / 350);
-          ctx.save();
-          ctx.globalAlpha = alpha;
-          drawFrame(introFrameIdx);
-          ctx.restore();
-        }
-
+        const cx = cssW * 0.5;
+        const cy = cssH * 0.5;
         const numRandom = meta.chars.length - 1;
-        const tick = Math.floor(elapsed / 75);
+        const tick = Math.floor(elapsed / 70);
+        const halfW = cellW * 0.5;
+        const halfH = cellH * 0.5;
+
+        if (meta.mode === "color") {
+          ctx.font = `bold ${fontPx}px ${FONT_FAMILY}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+        }
 
         for (let i = 0; i < particles.length; i++) {
           const p = particles[i];
           const t = Math.max(0, Math.min(1, (elapsed - p.delay) / p.dur));
-          const eased = 1 - Math.pow(1 - t, 3);
-          const arc = Math.sin(Math.PI * t) * p.swirl;
-          const x = p.sx + (p.tx - p.sx) * eased + p.nx * arc;
-          const y = p.sy + (p.ty - p.sy) * eased + p.ny * arc;
+
+          let x, y;
+          if (t >= 1) {
+            x = p.tx;
+            y = p.ty;
+          } else {
+            const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+            const pulse = Math.sin(Math.PI * t);
+            const inv = 1 - t;
+
+            x = p.sx + (p.tx - p.sx) * e;
+            y = p.sy + (p.ty - p.sy) * e;
+
+            // Gentle inward pull creates the glowing central cluster before locking into shape
+            const pull = pulse * pulse * p.pullStrength;
+            x += (cx - x) * pull;
+            y += (cy - y) * pull;
+
+            // Cohesive swirl that cleanly decays to 0 at t=1
+            const angle = pulse * p.swirlAngle;
+            const dx = x - cx;
+            const dy = y - cy;
+            const ca = Math.cos(angle);
+            const sa = Math.sin(angle);
+            x = cx + dx * ca - dy * sa;
+            y = cy + dx * sa + dy * ca;
+
+            // Subtle micro-flutter while scattered
+            const jitter = inv * inv * 12;
+            x += Math.sin(elapsed * 0.014 + p.phase) * jitter;
+            y += Math.cos(elapsed * 0.016 + p.phase * 1.3) * jitter;
+          }
 
           const drawIdx =
             t < 0.72
-              ? 1 + ((tick * 13 + p.seed) % numRandom)
+              ? 1 + ((tick * 11 + p.seed) % numRandom)
               : p.charIdx;
 
           if (meta.mode === "bw" && atlasCanvas) {
@@ -417,66 +410,121 @@ WATCH_TEMPLATE = """<!doctype html>
               0,
               atlasCellW,
               atlasCellH,
-              x,
-              y,
+              x - halfW,
+              y - halfH,
               cellW,
               cellH
             );
           } else {
-            ctx.fillStyle = t < 0.45 ? "#e5e5e5" : p.colorCss;
+            ctx.fillStyle = t < 0.48 ? "#f2f2f2" : p.colorCss;
             ctx.fillText(meta.chars[drawIdx], x, y);
           }
         }
       }
 
-      function startPlayback(now) {
-        phase = "play";
-        phaseStartMs = now;
-        if (soundOn && audio) {
-          audio.currentTime = 0;
-          audio.play().catch(() => {});
-        }
-      }
+      function drawFrame(frameIdx) {
+        const base = frameOffset(frameIdx);
+        const cols = meta.cols;
+        const rows = meta.rows;
+        const chars = meta.chars;
 
-      function replayIntro() {
-        if (!meta || !frameBytes) return;
-        if (audio) {
-          audio.pause();
-          audio.currentTime = 0;
+        if (meta.mode === "bw" && atlasCanvas) {
+          for (let r = 0; r < rows; r++) {
+            const rowOff = base + r * cols;
+            const y = oy + r * cellH;
+            for (let c = 0; c < cols; c++) {
+              const idx = frameBytes[rowOff + c];
+              if (idx === 0) continue;
+              ctx.drawImage(
+                atlasCanvas,
+                idx * atlasCellW,
+                0,
+                atlasCellW,
+                atlasCellH,
+                ox + c * cellW,
+                y,
+                cellW,
+                cellH
+              );
+            }
+          }
+          return;
         }
-        randomizeParticleStarts();
-        phase = "intro";
-        phaseStartMs = performance.now();
+
+        const rOff = base + cellCount;
+        const gOff = rOff + cellCount;
+        const bOff = gOff + cellCount;
+
+        ctx.font = `bold ${fontPx}px ${FONT_FAMILY}`;
+        ctx.textBaseline = "middle";
+
+        if (isTrueMono) {
+          ctx.textAlign = "left";
+          for (let r = 0; r < rows; r++) {
+            const rowStart = r * cols;
+            const y = oy + (r + 0.5) * cellH;
+            let c = 0;
+            while (c < cols) {
+              const i = rowStart + c;
+              const idx = frameBytes[base + i];
+              if (idx === 0) {
+                c++;
+                continue;
+              }
+              const cr = frameBytes[rOff + i];
+              const cg = frameBytes[gOff + i];
+              const cb = frameBytes[bOff + i];
+              let run = chars[idx];
+              const startC = c;
+              c++;
+              while (c < cols) {
+                const ni = rowStart + c;
+                const nIdx = frameBytes[base + ni];
+                if (
+                  nIdx === 0 ||
+                  frameBytes[rOff + ni] !== cr ||
+                  frameBytes[gOff + ni] !== cg ||
+                  frameBytes[bOff + ni] !== cb
+                ) {
+                  break;
+                }
+                run += chars[nIdx];
+                c++;
+              }
+              ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
+              ctx.fillText(run, ox + startC * cellW, y);
+            }
+          }
+        } else {
+          ctx.textAlign = "center";
+          for (let r = 0; r < rows; r++) {
+            const rowStart = r * cols;
+            const y = oy + (r + 0.5) * cellH;
+            for (let c = 0; c < cols; c++) {
+              const i = rowStart + c;
+              const idx = frameBytes[base + i];
+              if (idx === 0) continue;
+              ctx.fillStyle = `rgb(${frameBytes[rOff + i]},${frameBytes[gOff + i]},${frameBytes[bOff + i]})`;
+              ctx.fillText(chars[idx], ox + (c + 0.5) * cellW, y);
+            }
+          }
+        }
       }
 
       function loop(now) {
-        if (phase === "intro") {
+        if (phase === "boot") {
+          renderAmbient(now);
+        } else if (phase === "intro") {
           const elapsed = now - phaseStartMs;
           renderIntro(elapsed);
-          if (elapsed >= INTRO_MS) {
-            phase = "hold";
+          if (elapsed >= maxEndMs) {
+            phase = "play";
             phaseStartMs = now;
-          }
-        } else if (phase === "hold") {
-          ctx.fillStyle = "#000";
-          ctx.fillRect(0, 0, cssW, cssH);
-          drawFrame(introFrameIdx);
-          if (now - phaseStartMs >= HOLD_MS) {
-            startPlayback(now);
           }
         } else if (phase === "play") {
-          let t = (now - phaseStartMs) / 1000;
-          if (soundOn && audio && !audio.paused && !audio.ended) {
-            t = audio.currentTime;
-          }
-          if (t >= meta.duration) {
-            phaseStartMs = now;
-            t = 0;
-            if (soundOn && audio) {
-              audio.currentTime = 0;
-              audio.play().catch(() => {});
-            }
-          }
+          const elapsedSec = (now - phaseStartMs) / 1000;
+          const startOffsetSec = introFrameIdx / meta.fps;
+          const t = (startOffsetSec + elapsedSec) % meta.duration;
           const frameIdx = Math.min(meta.frameCount - 1, Math.max(0, Math.floor(t * meta.fps)));
           ctx.fillStyle = "#000";
           ctx.fillRect(0, 0, cssW, cssH);
@@ -485,55 +533,10 @@ WATCH_TEMPLATE = """<!doctype html>
         requestAnimationFrame(loop);
       }
 
-      function toggleSound() {
-        if (!audio) return;
-        if (!audioUnlocked) {
-          audioUnlocked = true;
-          soundOn = true;
-          if (phase === "play") {
-            const elapsedSec = ((performance.now() - phaseStartMs) / 1000) % meta.duration;
-            audio.currentTime = elapsedSec;
-            audio.play().catch(() => {});
-          } else {
-            const pr = audio.play();
-            if (pr && pr.then) {
-              pr.then(() => {
-                audio.pause();
-                audio.currentTime = 0;
-              }).catch(() => {});
-            }
-          }
-          showHint("sound on", 1400);
-          return;
-        }
-        soundOn = !soundOn;
-        if (soundOn && phase === "play") {
-          const elapsedSec = ((performance.now() - phaseStartMs) / 1000) % meta.duration;
-          audio.currentTime = elapsedSec;
-          audio.play().catch(() => {});
-          showHint("sound on", 1400);
-        } else {
-          audio.pause();
-          showHint("sound off", 1400);
-        }
-      }
-
-      canvas.addEventListener("pointerdown", () => {
-        const now = performance.now();
-        if (now - lastTapMs < 300) {
-          lastTapMs = 0;
-          replayIntro();
-          return;
-        }
-        lastTapMs = now;
-        if (audio) toggleSound();
-      });
-
       window.addEventListener("resize", resize);
 
       async function decodeFrames(buffer) {
         const bytes = new Uint8Array(buffer);
-        // Check gzip magic bytes (0x1f 0x8b) so it works whether proxy decompresses or not
         if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
           const ds = new DecompressionStream("gzip");
           const stream = new Blob([bytes]).stream().pipeThrough(ds);
@@ -544,36 +547,28 @@ WATCH_TEMPLATE = """<!doctype html>
       }
 
       async function boot() {
+        resize();
+        spawnAmbient();
+        requestAnimationFrame(loop);
+
         try {
-          resize();
           const metaRes = await fetch(`/data/${VIDEO_ID}/meta.json`);
           if (!metaRes.ok) throw new Error("meta fetch failed");
           meta = await metaRes.json();
           cellCount = meta.cols * meta.rows;
 
-          loader.textContent = "loading frames_";
           const frameRes = await fetch(`/data/${VIDEO_ID}/frames.bin.gz`);
           if (!frameRes.ok) throw new Error("frames fetch failed");
           const buf = await frameRes.arrayBuffer();
           frameBytes = await decodeFrames(buf);
 
-          if (meta.hasAudio && meta.audioFile) {
-            audio = new Audio(`/data/${VIDEO_ID}/${meta.audioFile}`);
-            audio.preload = "auto";
-            audio.loop = false;
-            showHint("sound off · tap", 0);
-          }
-
           resize();
           introFrameIdx = pickIntroFrame();
           particles = buildParticles(introFrameIdx);
 
-          loader.classList.add("hidden");
           phase = "intro";
           phaseStartMs = performance.now();
-          requestAnimationFrame(loop);
         } catch (err) {
-          loader.textContent = "error loading ascii stream";
           console.error(err);
         }
       }
@@ -604,21 +599,12 @@ def serve_data(video_id: str, filename: str):
     if not (target_dir / filename).exists():
         abort(404)
 
-    if filename == "meta.json":
-        mime = "application/json"
-        conditional = False
-    elif filename == "frames.bin.gz":
-        mime = "application/octet-stream"
-        conditional = False
-    else:
-        mime = "audio/mp4"
-        conditional = True
-
+    mime = "application/json" if filename == "meta.json" else "application/octet-stream"
     return send_from_directory(
         target_dir,
         filename,
         mimetype=mime,
-        conditional=conditional,
+        conditional=False,
         max_age=86400,
     )
 
@@ -630,7 +616,7 @@ def run_web_server():
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Mujhe koi bhi video bhejo (20 MB se chhota).\n"
-        "Main use live ASCII animation me convert karke ek direct open link de dunga!"
+        "Main use direct autoplay ASCII animation me convert karke ek open link de dunga!"
     )
 
 
@@ -715,10 +701,10 @@ async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE
         and "127.0.0.1" not in BASE_URL
     )
 
-    msg = f"Ready ({label})!\nLink: {watch_url}\n(Double-tap = intro replay, single tap = sound)"
+    msg = f"Ready ({label})!\n{watch_url}"
     if is_public_https:
         btn = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Open Live ASCII", url=watch_url)]]
+            [[InlineKeyboardButton("Open ASCII", url=watch_url)]]
         )
         await query.edit_message_text(msg, reply_markup=btn)
     else:
