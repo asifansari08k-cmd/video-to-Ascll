@@ -52,11 +52,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "${BOT_TOKEN:-}" ]; then
-            echo "Error: BOT_TOKEN secret missing hai."
-            exit 1
-          fi
-
           TUNNEL_LOG="$(mktemp)"
           cleanup() {
             if [ -n "${TUNNEL_PID:-}" ]; then
