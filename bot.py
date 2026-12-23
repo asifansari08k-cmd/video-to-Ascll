@@ -100,10 +100,34 @@ WATCH_TEMPLATE = """<!doctype html>
       background: #000;
       touch-action: none;
     }
+    #tap-cue {
+      position: fixed;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      color: rgba(255, 255, 255, 0.72);
+      font-family: "Courier New", "Liberation Mono", "DejaVu Sans Mono", monospace;
+      font-size: 13px;
+      letter-spacing: 0.16em;
+      text-transform: lowercase;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+      white-space: nowrap;
+    }
+    #tap-cue.show {
+      opacity: 1;
+      animation: cuePulse 1.8s ease-in-out infinite;
+    }
+    @keyframes cuePulse {
+      0%, 100% { opacity: 0.42; }
+      50% { opacity: 0.88; }
+    }
   </style>
 </head>
 <body>
   <canvas id="stage"></canvas>
+  <div id="tap-cue">tap anywhere</div>
 
   <script>
     const VIDEO_ID = {{ video_id | tojson }};
@@ -145,15 +169,30 @@ WATCH_TEMPLATE = """<!doctype html>
 
       const canvas = document.getElementById("stage");
       const ctx = canvas.getContext("2d", { alpha: false });
+      const tapCue = document.getElementById("tap-cue");
 
       let meta = null;
       let frameBytes = null;
+      let framesReady = false;
       let cellCount = 0;
 
-      let audio = null;
-      let audioUnlocked = false;
-      let pendingSeekSec = null;
-      let unlockBound = false;
+      // Web Audio API state (reliable unlock on mobile Chrome and Safari)
+      let hasAudio = false;
+      let audioCtx = null;
+      let audioRawBytes = null;
+      let audioBuffer = null;
+      let audioSource = null;
+      let audioStartCtxTime = 0;
+      let audioStartOffset = 0;
+      let audioSyncDur = 0;
+      let decodingAudio = false;
+      let decodeFailed = false;
+      let audioFetchFailed = false;
+      let fallbackAudio = null;
+      let fallbackAudioStarted = false;
+
+      let gateDismissed = false;
+      let gestureBound = false;
 
       let cssW = window.innerWidth;
       let cssH = window.innerHeight;
@@ -178,52 +217,107 @@ WATCH_TEMPLATE = """<!doctype html>
       let activeOffsetSec = 0;
       let lastAmbientMs = performance.now();
 
-      function detachUnlockListeners() {
-        if (!unlockBound) return;
-        unlockBound = false;
-        window.removeEventListener("touchend", unlockFromGesture, true);
-        window.removeEventListener("mouseup", unlockFromGesture, true);
-        window.removeEventListener("click", unlockFromGesture, true);
-        window.removeEventListener("keydown", unlockFromKey, true);
+      function showTapCue() {
+        tapCue.classList.add("show");
       }
 
-      function attachUnlockListeners() {
-        if (unlockBound || !audio) return;
-        unlockBound = true;
-        window.addEventListener("touchend", unlockFromGesture, { capture: true, passive: true });
-        window.addEventListener("mouseup", unlockFromGesture, { capture: true, passive: true });
-        window.addEventListener("click", unlockFromGesture, { capture: true, passive: true });
-        window.addEventListener("keydown", unlockFromKey, { capture: true, passive: true });
+      function hideTapCue() {
+        tapCue.classList.remove("show");
       }
 
-      function applyAudioSeek(targetSec) {
-        if (!audio || !meta || meta.duration <= 0) return;
-        const clamped = ((targetSec % meta.duration) + meta.duration) % meta.duration;
-        if (audio.readyState >= 1) {
-          try {
-            if (Math.abs((audio.currentTime || 0) - clamped) > 0.2) {
-              audio.currentTime = clamped;
-            }
-            pendingSeekSec = null;
-          } catch (_) {
-            pendingSeekSec = clamped;
-          }
-        } else {
-          pendingSeekSec = clamped;
+      function attachGestureListeners() {
+        if (gestureBound) return;
+        gestureBound = true;
+        window.addEventListener("pointerdown", onUserGesture, { capture: true, passive: true });
+        window.addEventListener("touchend", onUserGesture, { capture: true, passive: true });
+        window.addEventListener("click", onUserGesture, { capture: true, passive: true });
+        window.addEventListener("keydown", onKeyGesture, { capture: true, passive: true });
+      }
+
+      function detachGestureListeners() {
+        if (!gestureBound) return;
+        gestureBound = false;
+        window.removeEventListener("pointerdown", onUserGesture, true);
+        window.removeEventListener("touchend", onUserGesture, true);
+        window.removeEventListener("click", onUserGesture, true);
+        window.removeEventListener("keydown", onKeyGesture, true);
+      }
+
+      function ensureAudioContext() {
+        if (audioCtx) return audioCtx;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          decodeFailed = true;
+          return null;
         }
+        try {
+          audioCtx = new AudioCtx();
+          audioCtx.addEventListener("statechange", () => {
+            if (!audioCtx || audioCtx.state !== "running") return;
+            hideTapCue();
+            if (!gateDismissed) {
+              gateDismissed = true;
+              maybeStartIntro();
+            }
+            decodeAudioIfReady();
+            if (phase === "play" && audioBuffer && !audioSource) {
+              startBufferPlayback(getPlayTimeSec(performance.now()));
+              detachGestureListeners();
+            }
+          });
+        } catch (_) {
+          decodeFailed = true;
+          audioCtx = null;
+        }
+        return audioCtx;
+      }
+
+      function playSilentUnlock() {
+        if (!audioCtx) return;
+        try {
+          const buf = audioCtx.createBuffer(1, 1, 22050);
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioCtx.destination);
+          src.start(0);
+        } catch (_) {}
+      }
+
+      function stopBufferPlayback() {
+        if (!audioSource) return;
+        try {
+          audioSource.stop();
+        } catch (_) {}
+        try {
+          audioSource.disconnect();
+        } catch (_) {}
+        audioSource = null;
       }
 
       function getPlayTimeSec(now) {
         if (
-          audio &&
-          !audio.paused &&
-          !audio.muted &&
-          !audio.ended &&
-          audio.readyState >= 2 &&
+          audioSource &&
+          audioCtx &&
+          audioCtx.state === "running" &&
+          audioSyncDur > 0 &&
+          meta &&
+          Math.abs(audioSyncDur - meta.duration) < 0.5
+        ) {
+          const elapsed = Math.max(0, audioCtx.currentTime - audioStartCtxTime);
+          const t = (audioStartOffset + elapsed) % meta.duration;
+          activeOffsetSec = t;
+          phaseStartMs = now;
+          return t;
+        }
+        if (
+          fallbackAudio &&
+          !fallbackAudio.paused &&
+          !fallbackAudio.ended &&
+          fallbackAudio.readyState >= 2 &&
           meta &&
           meta.duration > 0
         ) {
-          const t = audio.currentTime % meta.duration;
+          const t = fallbackAudio.currentTime % meta.duration;
           activeOffsetSec = t;
           phaseStartMs = now;
           return t;
@@ -232,89 +326,170 @@ WATCH_TEMPLATE = """<!doctype html>
         return (activeOffsetSec + elapsedSec) % meta.duration;
       }
 
-      function startAudioAt(targetSec) {
-        if (!audio) return;
-        audio.muted = false;
-        applyAudioSeek(targetSec);
-        const pr = audio.play();
+      function startBufferPlayback(offsetSec) {
+        if (!audioCtx || !audioBuffer || audioCtx.state !== "running" || !meta) return false;
+        const bufDur = audioBuffer.duration;
+        if (!bufDur || bufDur <= 0.05) return false;
+
+        stopBufferPlayback();
+        const src = audioCtx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.loop = true;
+        src.loopStart = 0;
+        const syncDur =
+          Math.abs(bufDur - meta.duration) < 0.5 ? Math.min(bufDur, meta.duration) : bufDur;
+        src.loopEnd = syncDur;
+        src.connect(audioCtx.destination);
+
+        const safeOffset = ((offsetSec % syncDur) + syncDur) % syncDur;
+        src.start(0, safeOffset);
+
+        audioSource = src;
+        audioStartCtxTime = audioCtx.currentTime;
+        audioStartOffset = safeOffset;
+        audioSyncDur = syncDur;
+        return true;
+      }
+
+      function initFallbackAudio() {
+        if (fallbackAudio || !meta || !meta.audioFile) return;
+        fallbackAudio = new Audio(`/data/${VIDEO_ID}/${meta.audioFile}`);
+        fallbackAudio.preload = "auto";
+        fallbackAudio.loop = true;
+        fallbackAudio.playsInline = true;
+        fallbackAudio.load();
+      }
+
+      function startFallbackAudio(offsetSec) {
+        if (!fallbackAudio || fallbackAudioStarted) return;
+        fallbackAudio.muted = false;
+        if (fallbackAudio.readyState >= 1 && meta && meta.duration > 0) {
+          const clamped = ((offsetSec % meta.duration) + meta.duration) % meta.duration;
+          try {
+            fallbackAudio.currentTime = clamped;
+          } catch (_) {}
+        }
+        const pr = fallbackAudio.play();
         if (pr && typeof pr.then === "function") {
           pr.then(() => {
-            audioUnlocked = true;
-            if (phase === "play" && audio && !audio.muted && !audio.paused) {
-              detachUnlockListeners();
-            }
+            fallbackAudioStarted = true;
+            detachGestureListeners();
           }).catch(() => {
-            attachUnlockListeners();
+            attachGestureListeners();
           });
         }
       }
 
-      function unlockFromGesture() {
-        if (!audio) {
-          detachUnlockListeners();
+      function decodeAudioIfReady() {
+        if (!hasAudio || !audioRawBytes || audioBuffer || decodingAudio || decodeFailed) return;
+        const ac = ensureAudioContext();
+        if (!ac) {
+          initFallbackAudio();
           return;
         }
-        if (phase === "play") {
-          if (!audio.paused && !audio.muted && !audio.ended) {
-            detachUnlockListeners();
+        decodingAudio = true;
+        const copy = audioRawBytes.slice(0);
+        ac.decodeAudioData(
+          copy,
+          (decoded) => {
+            decodingAudio = false;
+            audioBuffer = decoded;
+            audioRawBytes = null;
+            if (phase === "play" && !audioSource && audioCtx && audioCtx.state === "running") {
+              startBufferPlayback(getPlayTimeSec(performance.now()));
+              detachGestureListeners();
+            }
+          },
+          () => {
+            decodingAudio = false;
+            decodeFailed = true;
+            audioRawBytes = null;
+            initFallbackAudio();
+            if (phase === "play") {
+              startFallbackAudio(getPlayTimeSec(performance.now()));
+            }
+          }
+        );
+      }
+
+      function tryStartAudioNow(offsetSec) {
+        if (!hasAudio || audioFetchFailed) return;
+        if (audioBuffer && audioCtx && audioCtx.state === "running") {
+          if (startBufferPlayback(offsetSec)) {
+            detachGestureListeners();
             return;
           }
-          startAudioAt(getPlayTimeSec(performance.now()));
+        }
+        if (decodeFailed) {
+          initFallbackAudio();
+          startFallbackAudio(offsetSec);
+          return;
+        }
+        if (audioCtx && audioCtx.state !== "running") {
+          attachGestureListeners();
+        }
+      }
+
+      function onUserGesture() {
+        if (!hasAudio || audioFetchFailed) {
+          gateDismissed = true;
+          hideTapCue();
+          detachGestureListeners();
+          maybeStartIntro();
           return;
         }
 
-        // During boot/intro, silently unlock the audio element so play starts with sound
-        if (audioUnlocked) return;
-        audio.muted = true;
-        const pr = audio.play();
-        if (pr && typeof pr.then === "function") {
-          pr.then(() => {
-            audioUnlocked = true;
-            if (!audio) return;
-            if (phase !== "play") {
-              audio.pause();
-              try {
-                audio.currentTime = 0;
-              } catch (_) {}
-            } else {
-              startAudioAt(getPlayTimeSec(performance.now()));
-            }
-          }).catch(() => {});
+        const ac = ensureAudioContext();
+        if (ac) {
+          if (ac.state !== "running") {
+            playSilentUnlock();
+            ac.resume()
+              .then(() => {
+                if (ac.state === "running") {
+                  decodeAudioIfReady();
+                  if (phase === "play" && audioBuffer && !audioSource) {
+                    startBufferPlayback(getPlayTimeSec(performance.now()));
+                    detachGestureListeners();
+                  }
+                }
+              })
+              .catch(() => {});
+          }
+          decodeAudioIfReady();
+        }
+
+        if (!gateDismissed) {
+          gateDismissed = true;
+          hideTapCue();
+          maybeStartIntro();
+        }
+
+        if (phase === "play") {
+          if (audioSource && ac && ac.state === "running") {
+            detachGestureListeners();
+          } else if (audioBuffer && ac && ac.state === "running") {
+            startBufferPlayback(getPlayTimeSec(performance.now()));
+            detachGestureListeners();
+          } else if (decodeFailed) {
+            initFallbackAudio();
+            startFallbackAudio(getPlayTimeSec(performance.now()));
+          }
         }
       }
 
-      function unlockFromKey(e) {
+      function onKeyGesture(e) {
         if (e.key === "Escape") return;
         if ((e.ctrlKey || e.metaKey) && ["+", "-", "=", "0", "s", "S"].includes(e.key)) return;
-        unlockFromGesture();
+        onUserGesture();
       }
 
-      function setupAudio() {
-        if (!meta || !meta.hasAudio || !meta.audioFile) return;
-        audio = new Audio(`/data/${VIDEO_ID}/${meta.audioFile}`);
-        audio.preload = "auto";
-        audio.loop = true;
-        audio.playsInline = true;
-
-        audio.addEventListener("loadedmetadata", () => {
-          if (pendingSeekSec !== null && phase === "play" && audio && !audio.muted) {
-            applyAudioSeek(pendingSeekSec);
-          }
-        });
-        audio.addEventListener("playing", () => {
-          if (audio && !audio.muted && phase === "play") {
-            audioUnlocked = true;
-            detachUnlockListeners();
-          }
-        });
-        audio.addEventListener("error", () => {
-          detachUnlockListeners();
-          audio = null;
-        });
-
-        audio.load();
-        attachUnlockListeners();
-      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden || !hasAudio || phase !== "play") return;
+        if (audioCtx && audioCtx.state !== "running") {
+          audioCtx.resume().catch(() => {});
+          attachGestureListeners();
+        }
+      });
 
       function spawnAmbient() {
         const count = Math.min(1200, Math.max(500, Math.floor((cssW * cssH) / 360)));
@@ -491,6 +666,17 @@ WATCH_TEMPLATE = """<!doctype html>
 
         maxEndMs = maxEnd > 0 ? maxEnd : 2000;
         return out;
+      }
+
+      function maybeStartIntro() {
+        if (phase !== "boot" || !framesReady) return;
+        if (hasAudio && !gateDismissed && !audioFetchFailed) return;
+        hideTapCue();
+        resize();
+        introFrameIdx = pickIntroFrame();
+        particles = buildParticles(introFrameIdx);
+        phase = "intro";
+        phaseStartMs = performance.now();
       }
 
       function renderAmbient(now) {
@@ -711,7 +897,7 @@ WATCH_TEMPLATE = """<!doctype html>
             phase = "play";
             phaseStartMs = now;
             activeOffsetSec = introFrameIdx / meta.fps;
-            startAudioAt(activeOffsetSec);
+            tryStartAudioNow(activeOffsetSec);
           }
         } else if (phase === "play") {
           const t = getPlayTimeSec(now);
@@ -736,6 +922,22 @@ WATCH_TEMPLATE = """<!doctype html>
         return bytes;
       }
 
+      async function prefetchAudio() {
+        try {
+          const res = await fetch(`/data/${VIDEO_ID}/${meta.audioFile}`);
+          if (!res.ok) throw new Error(`audio HTTP ${res.status}`);
+          audioRawBytes = await res.arrayBuffer();
+          decodeAudioIfReady();
+        } catch (err) {
+          console.error(err);
+          audioFetchFailed = true;
+          gateDismissed = true;
+          hideTapCue();
+          detachGestureListeners();
+          maybeStartIntro();
+        }
+      }
+
       async function boot() {
         resize();
         spawnAmbient();
@@ -746,20 +948,37 @@ WATCH_TEMPLATE = """<!doctype html>
           if (!metaRes.ok) throw new Error("Failed to load metadata");
           meta = await metaRes.json();
           cellCount = meta.cols * meta.rows;
+          hasAudio = Boolean(meta.hasAudio && meta.audioFile);
 
-          setupAudio();
+          const tasks = [];
 
-          const frameRes = await fetch(`/data/${VIDEO_ID}/frames.bin.gz`);
-          if (!frameRes.ok) throw new Error("Failed to load frames");
-          const buf = await frameRes.arrayBuffer();
-          frameBytes = await decodeFrames(buf);
+          if (hasAudio) {
+            const ac = ensureAudioContext();
+            if (ac && ac.state === "running") {
+              gateDismissed = true;
+            } else {
+              attachGestureListeners();
+              showTapCue();
+            }
+            tasks.push(prefetchAudio());
+          } else {
+            gateDismissed = true;
+          }
 
-          resize();
-          introFrameIdx = pickIntroFrame();
-          particles = buildParticles(introFrameIdx);
+          const frameTask = fetch(`/data/${VIDEO_ID}/frames.bin.gz`)
+            .then((r) => {
+              if (!r.ok) throw new Error("Failed to load frames");
+              return r.arrayBuffer();
+            })
+            .then(decodeFrames)
+            .then((bytes) => {
+              frameBytes = bytes;
+              framesReady = true;
+              maybeStartIntro();
+            });
 
-          phase = "intro";
-          phaseStartMs = performance.now();
+          tasks.push(frameTask);
+          await Promise.all(tasks);
         } catch (err) {
           console.error(err);
         }
