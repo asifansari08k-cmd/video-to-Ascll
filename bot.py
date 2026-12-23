@@ -3,11 +3,13 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 
 from flask import Flask, abort, render_template_string, send_from_directory
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -138,13 +140,13 @@ WATCH_TEMPLATE = """<!doctype html>
       let ambient = [];
       let particles = [];
       let introFrameIdx = 0;
-      let maxEndMs = 2400;
+      let maxEndMs = 2000;
       let phase = "boot"; // boot -> intro -> play (continuous autoplay loop)
       let phaseStartMs = 0;
       let lastAmbientMs = performance.now();
 
       function spawnAmbient() {
-        const count = Math.min(2600, Math.max(900, Math.floor((cssW * cssH) / 150)));
+        const count = Math.min(1200, Math.max(500, Math.floor((cssW * cssH) / 360)));
         ambient = new Array(count);
         for (let i = 0; i < count; i++) {
           ambient[i] = {
@@ -195,6 +197,11 @@ WATCH_TEMPLATE = """<!doctype html>
         const basePx = 100;
         ctx.font = `bold ${basePx}px ${FONT_FAMILY}`;
         const mW = ctx.measureText("M").width || 60;
+        const dotW = ctx.measureText(".").width;
+        const atW = ctx.measureText("@").width;
+        // Measure at 100px for reliable monospace detection across mobile fonts
+        isTrueMono = Math.abs(dotW - atW) < 0.5;
+
         const widthPerPx = mW / basePx;
         const heightPerPx = widthPerPx / meta.cellRatio;
 
@@ -207,10 +214,6 @@ WATCH_TEMPLATE = """<!doctype html>
         cellH = cellW / meta.cellRatio;
         ox = (cssW - meta.cols * cellW) * 0.5;
         oy = (cssH - meta.rows * cellH) * 0.5;
-
-        const dotW = ctx.measureText(".").width;
-        const atW = ctx.measureText("@").width;
-        isTrueMono = Math.abs(dotW - atW) < 0.08;
 
         if (meta.mode === "bw") {
           buildGlyphAtlas();
@@ -287,8 +290,8 @@ WATCH_TEMPLATE = """<!doctype html>
           const swirlAngle = (isMainSwirl ? 1 : -0.45) * (0.45 + Math.random() * 0.8);
           const pullStrength = 0.28 + Math.random() * 0.24;
 
-          const delay = Math.random() * 250 + distNorm * 160;
-          const dur = 1550 + Math.random() * 450;
+          const delay = Math.random() * 200 + distNorm * 140;
+          const dur = 1350 + Math.random() * 350;
           if (delay + dur > maxEnd) maxEnd = delay + dur;
 
           let r = 245, g = 245, b = 245;
@@ -316,7 +319,7 @@ WATCH_TEMPLATE = """<!doctype html>
           });
         }
 
-        maxEndMs = maxEnd > 0 ? maxEnd : 2200;
+        maxEndMs = maxEnd > 0 ? maxEnd : 2000;
         return out;
       }
 
@@ -378,12 +381,11 @@ WATCH_TEMPLATE = """<!doctype html>
             x = p.sx + (p.tx - p.sx) * e;
             y = p.sy + (p.ty - p.sy) * e;
 
-            // Gentle inward pull creates the glowing central cluster before locking into shape
+            // Gentle inward pull creates a dense swirling cluster before locking into shape
             const pull = pulse * pulse * p.pullStrength;
             x += (cx - x) * pull;
             y += (cy - y) * pull;
 
-            // Cohesive swirl that cleanly decays to 0 at t=1
             const angle = pulse * p.swirlAngle;
             const dx = x - cx;
             const dy = y - cy;
@@ -392,8 +394,7 @@ WATCH_TEMPLATE = """<!doctype html>
             x = cx + dx * ca - dy * sa;
             y = cy + dx * sa + dy * ca;
 
-            // Subtle micro-flutter while scattered
-            const jitter = inv * inv * 12;
+            const jitter = inv * inv * 11;
             x += Math.sin(elapsed * 0.014 + p.phase) * jitter;
             y += Math.cos(elapsed * 0.016 + p.phase * 1.3) * jitter;
           }
@@ -428,24 +429,44 @@ WATCH_TEMPLATE = """<!doctype html>
         const rows = meta.rows;
         const chars = meta.chars;
 
-        if (meta.mode === "bw" && atlasCanvas) {
-          for (let r = 0; r < rows; r++) {
-            const rowOff = base + r * cols;
-            const y = oy + r * cellH;
-            for (let c = 0; c < cols; c++) {
-              const idx = frameBytes[rowOff + c];
-              if (idx === 0) continue;
-              ctx.drawImage(
-                atlasCanvas,
-                idx * atlasCellW,
-                0,
-                atlasCellW,
-                atlasCellH,
-                ox + c * cellW,
-                y,
-                cellW,
-                cellH
-              );
+        if (meta.mode === "bw") {
+          if (isTrueMono) {
+            ctx.font = `bold ${fontPx}px ${FONT_FAMILY}`;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillStyle = "#f5f5f5";
+            for (let r = 0; r < rows; r++) {
+              const rowOff = base + r * cols;
+              let line = "";
+              let hasInk = false;
+              for (let c = 0; c < cols; c++) {
+                const idx = frameBytes[rowOff + c];
+                if (idx > 0) hasInk = true;
+                line += chars[idx];
+              }
+              if (hasInk) {
+                ctx.fillText(line, ox, oy + (r + 0.5) * cellH);
+              }
+            }
+          } else if (atlasCanvas) {
+            for (let r = 0; r < rows; r++) {
+              const rowOff = base + r * cols;
+              const y = oy + r * cellH;
+              for (let c = 0; c < cols; c++) {
+                const idx = frameBytes[rowOff + c];
+                if (idx === 0) continue;
+                ctx.drawImage(
+                  atlasCanvas,
+                  idx * atlasCellW,
+                  0,
+                  atlasCellW,
+                  atlasCellH,
+                  ox + c * cellW,
+                  y,
+                  cellW,
+                  cellH
+                );
+              }
             }
           }
           return;
@@ -553,12 +574,12 @@ WATCH_TEMPLATE = """<!doctype html>
 
         try {
           const metaRes = await fetch(`/data/${VIDEO_ID}/meta.json`);
-          if (!metaRes.ok) throw new Error("meta fetch failed");
+          if (!metaRes.ok) throw new Error("Failed to load metadata");
           meta = await metaRes.json();
           cellCount = meta.cols * meta.rows;
 
           const frameRes = await fetch(`/data/${VIDEO_ID}/frames.bin.gz`);
-          if (!frameRes.ok) throw new Error("frames fetch failed");
+          if (!frameRes.ok) throw new Error("Failed to load frames");
           const buf = await frameRes.arrayBuffer();
           frameBytes = await decodeFrames(buf);
 
@@ -613,35 +634,100 @@ def run_web_server():
     web_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
 
 
+async def safe_answer(query, text: str | None = None, show_alert: bool = False) -> None:
+    try:
+        await query.answer(text=text, show_alert=show_alert)
+    except (TimedOut, NetworkError, BadRequest):
+        pass
+
+
+async def safe_edit(
+    message,
+    text: str,
+    reply_markup=None,
+    fallback_chat_id: int | None = None,
+    bot=None,
+) -> None:
+    if message is not None:
+        for attempt in range(3):
+            try:
+                await message.edit_text(text, reply_markup=reply_markup)
+                return
+            except BadRequest as exc:
+                if "not modified" in str(exc).lower():
+                    return
+                break
+            except (TimedOut, NetworkError):
+                if attempt < 2:
+                    await asyncio.sleep(1.2 * (attempt + 1))
+
+    if bot is not None and fallback_chat_id is not None:
+        try:
+            await bot.send_message(
+                chat_id=fallback_chat_id,
+                text=text,
+                reply_markup=reply_markup,
+            )
+        except TelegramError as exc:
+            print(f"Failed to send fallback message: {exc}")
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
     await update.message.reply_text(
-        "Mujhe koi bhi video bhejo (20 MB se chhota).\n"
-        "Main use direct autoplay ASCII animation me convert karke ek open link de dunga!"
+        "Send me any video (under 20 MB).\n"
+        "I will convert it into a live autoplay ASCII animation and send you a direct link."
     )
 
 
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
+    if message is None:
+        return
     media = message.video or message.document
     if media is None:
         return
 
     if media.file_size and media.file_size > MAX_DOWNLOAD_BYTES:
         await message.reply_text(
-            "Telegram Bot API par sirf 20 MB se chhoti files download ho sakti hain. "
-            "Thoda chhota ya compressed video bhejo."
+            "Telegram Bot API only allows downloading files under 20 MB. "
+            "Please send a smaller or compressed video."
         )
         return
 
-    status = await message.reply_text("Video download ho raha hai...")
+    status = None
+    try:
+        status = await message.reply_text("Downloading video...")
+    except (TimedOut, NetworkError):
+        pass
+
     job_id = uuid.uuid4().hex[:8]
     input_path = UPLOAD_DIR / f"{job_id}.mp4"
 
-    try:
-        tg_file = await context.bot.get_file(media.file_id)
-        await tg_file.download_to_drive(custom_path=input_path)
-    except Exception as exc:
-        await status.edit_text(f"Download failed: {exc}")
+    downloaded = False
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            tg_file = await context.bot.get_file(media.file_id)
+            await tg_file.download_to_drive(custom_path=input_path)
+            downloaded = True
+            break
+        except (TimedOut, NetworkError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(1.5)
+        except Exception as exc:
+            last_exc = exc
+            break
+
+    if not downloaded:
+        await safe_edit(
+            status,
+            f"Download failed: {last_exc}",
+            fallback_chat_id=message.chat_id,
+            bot=context.bot,
+        )
         return
 
     PENDING_JOBS[job_id] = {
@@ -652,26 +738,41 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("B&W ASCII (140 cols)", callback_data=f"bw:{job_id}"),
-                InlineKeyboardButton("Colorful ASCII (110 cols)", callback_data=f"color:{job_id}"),
+                InlineKeyboardButton("B&W ASCII", callback_data=f"bw:{job_id}"),
+                InlineKeyboardButton("Color ASCII", callback_data=f"color:{job_id}"),
             ]
         ]
     )
-    await status.edit_text("Style choose karo:", reply_markup=keyboard)
+    await safe_edit(
+        status,
+        "Choose a style:",
+        reply_markup=keyboard,
+        fallback_chat_id=message.chat_id,
+        bot=context.bot,
+    )
 
 
 async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    if query is None or not query.data:
+        return
+
+    await safe_answer(query)
+    chat_id = query.message.chat_id if query.message else query.from_user.id
 
     mode, job_id = query.data.split(":", 1)
     job = PENDING_JOBS.get(job_id)
     if not job:
-        await query.edit_message_text("Ye job expire ho gaya ya pehle hi process ho chuka hai.")
+        await safe_edit(
+            query.message,
+            "This job has expired or has already been processed.",
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
         return
 
     if job["user_id"] != str(query.from_user.id):
-        await query.answer("Ye button aapke video ke liye nahi hai.", show_alert=True)
+        await safe_answer(query, "This button is not for your video.", show_alert=True)
         return
 
     PENDING_JOBS.pop(job_id, None)
@@ -679,20 +780,37 @@ async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE
     video_id = uuid.uuid4().hex[:10]
     output_dir = OUTPUT_DIR / video_id
 
-    label = "B&W ASCII" if mode == "bw" else "Colorful ASCII"
-    await query.edit_message_text(f"{label} live animation ban raha hai... thoda wait karo.")
+    label = "B&W ASCII" if mode == "bw" else "Color ASCII"
+    await safe_edit(
+        query.message,
+        f"Converting to {label}... please wait.",
+        fallback_chat_id=chat_id,
+        bot=context.bot,
+    )
 
+    t0 = time.perf_counter()
     try:
-        await asyncio.to_thread(
+        meta = await asyncio.to_thread(
             convert_video_to_ascii_web, input_path, str(output_dir), mode
         )
     except Exception as exc:
         shutil.rmtree(output_dir, ignore_errors=True)
-        await query.edit_message_text(f"Conversion error: {exc}")
+        await safe_edit(
+            query.message,
+            f"Conversion error: {exc}",
+            fallback_chat_id=chat_id,
+            bot=context.bot,
+        )
         return
     finally:
         if os.path.exists(input_path):
             os.remove(input_path)
+
+    elapsed = time.perf_counter() - t0
+    print(
+        f"Converted {video_id} ({label}): {meta['cols']}x{meta['rows']}, "
+        f"{meta['frameCount']} frames, {meta['sizeKB']} KB in {elapsed:.2f}s"
+    )
 
     watch_url = f"{BASE_URL}/watch/{video_id}"
     is_public_https = (
@@ -702,23 +820,47 @@ async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
     msg = f"Ready ({label})!\n{watch_url}"
-    if is_public_https:
-        btn = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Open ASCII", url=watch_url)]]
-        )
-        await query.edit_message_text(msg, reply_markup=btn)
-    else:
-        await query.edit_message_text(msg)
+    reply_markup = (
+        InlineKeyboardMarkup([[InlineKeyboardButton("Open ASCII", url=watch_url)]])
+        if is_public_https
+        else None
+    )
+    await safe_edit(
+        query.message,
+        msg,
+        reply_markup=reply_markup,
+        fallback_chat_id=chat_id,
+        bot=context.bot,
+    )
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    print(f"Telegram error: {context.error}")
 
 
 def main() -> None:
     if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN missing hai.")
+        raise SystemExit("BOT_TOKEN is missing.")
 
     server_thread = threading.Thread(target=run_web_server, daemon=True)
     server_thread.start()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .connect_timeout(30.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .media_write_timeout(60.0)
+        .pool_timeout(10.0)
+        .get_updates_connect_timeout(30.0)
+        .get_updates_read_timeout(30.0)
+        .get_updates_write_timeout(30.0)
+        .get_updates_pool_timeout(10.0)
+        .concurrent_updates(True)
+        .build()
+    )
+
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(
         MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video)
@@ -726,6 +868,7 @@ def main() -> None:
     app.add_handler(
         CallbackQueryHandler(handle_style_choice, pattern=r"^(bw|color):[a-f0-9]{8}$")
     )
+    app.add_error_handler(error_handler)
 
     print(f"Bot running! Web server: {BASE_URL} (port {PORT})")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
