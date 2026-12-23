@@ -34,6 +34,7 @@ def _has_audio_stream(video_path: str) -> bool:
 
 def _extract_audio(input_path: str, audio_path: str, duration_sec: float) -> bool:
     if not _has_audio_stream(input_path):
+        print("No audio stream detected in input video.")
         return False
 
     res = subprocess.run(
@@ -47,17 +48,23 @@ def _extract_audio(input_path: str, audio_path: str, duration_sec: float) -> boo
             "-t", f"{duration_sec:.4f}",
             "-c:a", "aac",
             "-b:a", "96k",
+            "-ac", "2",
+            "-ar", "44100",
             "-movflags", "+faststart",
             audio_path,
         ],
+        capture_output=True,
+        text=True,
         check=False,
     )
     ok = res.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 0
-    if not ok and os.path.exists(audio_path):
-        try:
-            os.remove(audio_path)
-        except OSError:
-            pass
+    if not ok:
+        print(f"Audio extraction failed (rc={res.returncode}): {res.stderr.strip()}")
+        if os.path.exists(audio_path):
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
     return ok
 
 
