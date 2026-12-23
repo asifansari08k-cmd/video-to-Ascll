@@ -1,7 +1,5 @@
 import gzip
 import json
-import os
-import subprocess
 from pathlib import Path
 
 import cv2
@@ -12,57 +10,15 @@ CELL_RATIO = 0.58  # Courier New Bold approx CELL_W / CELL_H
 MAX_DURATION_SEC = 60.0
 
 
-def _has_audio_stream(video_path: str) -> bool:
-    try:
-        res = subprocess.run(
-            [
-                "ffprobe",
-                "-v", "error",
-                "-select_streams", "a:0",
-                "-show_entries", "stream=codec_type",
-                "-of", "csv=p=0",
-                video_path,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return res.returncode == 0 and "audio" in res.stdout.lower()
-    except Exception:
-        return False
-
-
-def _extract_audio(input_path: str, audio_path: str) -> bool:
-    if not _has_audio_stream(input_path):
-        return False
-
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-loglevel", "error",
-            "-i", input_path,
-            "-map", "0:a:0",
-            "-vn",
-            "-c:a", "aac",
-            "-b:a", "96k",
-            "-movflags", "+faststart",
-            audio_path,
-        ],
-        check=False,
-    )
-    return os.path.exists(audio_path) and os.path.getsize(audio_path) > 0
-
-
 def convert_video_to_ascii_web(
     input_path: str,
     output_dir: str,
     mode: str = "color",
 ) -> dict:
     """
-    Video ko live HTML5 canvas ke liye gzipped ASCII binary grid + optional audio me convert karta hai.
-    mode='bw'    -> Script 1 style (landscape 140 cols, crisp B&W)
-    mode='color' -> Script 2 style (landscape 110 cols, original RGB colors)
+    Video ko pure live HTML5 canvas ke liye gzipped ASCII binary grid me convert karta hai.
+    mode='bw'    -> Script 1 style (crisp monochrome grid, max 9000 cells)
+    mode='color' -> Script 2 style (original RGB colors, max 7200 cells)
     """
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -87,11 +43,11 @@ def convert_video_to_ascii_web(
 
     if mode == "bw":
         cols = 140
-        max_cells = 8500
+        max_cells = 9000
         target_fps = min(src_fps, 24.0 if est_duration <= 30 else 18.0)
     else:
         cols = 110
-        max_cells = 6500
+        max_cells = 7200
         if est_duration <= 20:
             target_fps = min(src_fps, 24.0)
         elif est_duration <= 40:
@@ -141,7 +97,7 @@ def convert_video_to_ascii_web(
     if not raw_grays:
         raise RuntimeError("No usable frames extracted from video!")
 
-    # Fixed global contrast range (5th-95th percentile) to avoid flickering
+    # Fixed global contrast (5th-95th percentile) taaki brightness flicker na ho
     sample_count = min(len(raw_grays), 120)
     sample_positions = np.linspace(0, len(raw_grays) - 1, sample_count, dtype=int)
     stack = np.stack([raw_grays[i] for i in sample_positions], axis=0).astype(np.float32)
@@ -161,14 +117,10 @@ def convert_video_to_ascii_web(
 
             if mode == "color":
                 rgb = raw_rgbs[i]
-                # Light 5-bit quantization keeps colors rich and shrinks mobile load size
                 rgb_q = np.where(indices[:, :, None] > 0, rgb & 0xF8, 0).astype(np.uint8)
                 gz.write(rgb_q[:, :, 0].tobytes())
                 gz.write(rgb_q[:, :, 1].tobytes())
                 gz.write(rgb_q[:, :, 2].tobytes())
-
-    audio_file = "audio.m4a"
-    has_audio = _extract_audio(input_path, str(out_path / audio_file))
 
     meta = {
         "mode": mode,
@@ -179,8 +131,6 @@ def convert_video_to_ascii_web(
         "duration": round(len(raw_grays) / target_fps, 4),
         "chars": ASCII_CHARS,
         "cellRatio": CELL_RATIO,
-        "hasAudio": has_audio,
-        "audioFile": audio_file if has_audio else None,
     }
 
     with open(out_path / "meta.json", "w", encoding="utf-8") as mf:
