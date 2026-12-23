@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+  actions: write
 
 concurrency:
   group: ascii-telegram-bot
@@ -16,6 +17,41 @@ jobs:
     timeout-minutes: 355
 
     steps:
+      - name: Clear paused flag (arm auto-restart)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2026-03-10",
+              "User-Agent": "ascii-studio-bot",
+          }
+
+          def req(method, path):
+              r = urllib.request.Request(
+                  f"https://api.github.com{path}", headers=headers, method=method
+              )
+              try:
+                  with urllib.request.urlopen(r, timeout=20) as resp:
+                      body = resp.read()
+                      return resp.status, (json.loads(body.decode("utf-8")) if body else None)
+              except urllib.error.HTTPError as exc:
+                  return exc.code, None
+
+          status, data = req("GET", f"/repos/{repo}/releases/tags/bot-paused")
+          if status == 200 and isinstance(data, dict) and "id" in data:
+              req("DELETE", f"/repos/{repo}/releases/{data['id']}")
+              print("Cleared bot-paused release.")
+          req("DELETE", f"/repos/{repo}/git/refs/tags/bot-paused")
+          print("Auto-restart armed.")
+          PY
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -48,6 +84,11 @@ jobs:
       - name: Start Cloudflare Tunnel and Telegram Bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          ADMIN_ID: "8558656037"
+          STORE_CHAT_ID: "@filestoreing"
           PORT: "8000"
         run: |
           set -euo pipefail
@@ -74,7 +115,7 @@ jobs:
           done
 
           if [ -z "$BASE_URL" ]; then
-            echo "Error: Cloudflare tunnel URL nahi mila. Log:"
+            echo "Error: Could not get Cloudflare tunnel URL. Log:"
             cat "$TUNNEL_LOG"
             exit 1
           fi
