@@ -1,5 +1,7 @@
 import gzip
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import cv2
@@ -10,13 +12,63 @@ CELL_RATIO = 0.58  # Approximate Courier New Bold CELL_W / CELL_H
 MAX_DURATION_SEC = 60.0
 
 
+def _has_audio_stream(video_path: str) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type",
+                "-of", "csv=p=0",
+                video_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode == 0 and "audio" in res.stdout.lower()
+    except Exception:
+        return False
+
+
+def _extract_audio(input_path: str, audio_path: str, duration_sec: float) -> bool:
+    if not _has_audio_stream(input_path):
+        return False
+
+    res = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel", "error",
+            "-i", input_path,
+            "-map", "0:a:0",
+            "-vn",
+            "-t", f"{duration_sec:.4f}",
+            "-c:a", "aac",
+            "-b:a", "96k",
+            "-movflags", "+faststart",
+            audio_path,
+        ],
+        check=False,
+    )
+    ok = res.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 0
+    if not ok and os.path.exists(audio_path):
+        try:
+            os.remove(audio_path)
+        except OSError:
+            pass
+    return ok
+
+
 def convert_video_to_ascii_web(
     input_path: str,
     output_dir: str,
     mode: str = "color",
 ) -> dict:
     """
-    Convert a video into a gzipped ASCII binary grid for live HTML5 canvas playback.
+    Convert a video into a gzipped ASCII binary grid plus optional AAC audio
+    for live HTML5 canvas playback.
     mode='bw'    -> Crisp monochrome grid (up to 5200 cells)
     mode='color' -> Original RGB color grid (up to 4000 cells)
     """
@@ -145,17 +197,27 @@ def convert_video_to_ascii_web(
                     )
                 )
 
-    size_kb = frames_gz_path.stat().st_size / 1024.0
+    clip_duration = len(raw_grays) / target_fps
+    audio_file = "audio.m4a"
+    audio_path = out_path / audio_file
+    has_audio = _extract_audio(input_path, str(audio_path), clip_duration)
+
+    total_bytes = frames_gz_path.stat().st_size
+    if has_audio:
+        total_bytes += audio_path.stat().st_size
+
     meta = {
         "mode": mode,
         "cols": cols,
         "rows": rows,
         "fps": round(target_fps, 4),
         "frameCount": len(raw_grays),
-        "duration": round(len(raw_grays) / target_fps, 4),
+        "duration": round(clip_duration, 4),
         "chars": ASCII_CHARS,
         "cellRatio": CELL_RATIO,
-        "sizeKB": round(size_kb, 1),
+        "hasAudio": has_audio,
+        "audioFile": audio_file if has_audio else None,
+        "sizeKB": round(total_bytes / 1024.0, 1),
     }
 
     with open(out_path / "meta.json", "w", encoding="utf-8") as mf:
