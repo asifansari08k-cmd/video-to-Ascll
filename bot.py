@@ -56,7 +56,8 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Exact Telegram Bot API getFile limit (20 MiB)
 ID_PATTERN = re.compile(r"^[a-f0-9]{10}$")
-ALLOWED_FILES = {"meta.json", "frames.bin.gz"}
+REQUIRED_FILES = {"meta.json", "frames.bin.gz"}
+ALLOWED_FILES = {"meta.json", "frames.bin.gz", "audio.m4a"}
 
 PENDING_JOBS: dict[str, dict[str, str]] = {}
 STORE_LOCK = asyncio.Lock()
@@ -149,6 +150,11 @@ WATCH_TEMPLATE = """<!doctype html>
       let frameBytes = null;
       let cellCount = 0;
 
+      let audio = null;
+      let audioUnlocked = false;
+      let pendingSeekSec = null;
+      let unlockBound = false;
+
       let cssW = window.innerWidth;
       let cssH = window.innerHeight;
       let dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -169,7 +175,146 @@ WATCH_TEMPLATE = """<!doctype html>
       let maxEndMs = 2000;
       let phase = "boot"; // boot -> intro -> play (continuous autoplay loop)
       let phaseStartMs = 0;
+      let activeOffsetSec = 0;
       let lastAmbientMs = performance.now();
+
+      function detachUnlockListeners() {
+        if (!unlockBound) return;
+        unlockBound = false;
+        window.removeEventListener("touchend", unlockFromGesture, true);
+        window.removeEventListener("mouseup", unlockFromGesture, true);
+        window.removeEventListener("click", unlockFromGesture, true);
+        window.removeEventListener("keydown", unlockFromKey, true);
+      }
+
+      function attachUnlockListeners() {
+        if (unlockBound || !audio) return;
+        unlockBound = true;
+        window.addEventListener("touchend", unlockFromGesture, { capture: true, passive: true });
+        window.addEventListener("mouseup", unlockFromGesture, { capture: true, passive: true });
+        window.addEventListener("click", unlockFromGesture, { capture: true, passive: true });
+        window.addEventListener("keydown", unlockFromKey, { capture: true, passive: true });
+      }
+
+      function applyAudioSeek(targetSec) {
+        if (!audio || !meta || meta.duration <= 0) return;
+        const clamped = ((targetSec % meta.duration) + meta.duration) % meta.duration;
+        if (audio.readyState >= 1) {
+          try {
+            if (Math.abs((audio.currentTime || 0) - clamped) > 0.2) {
+              audio.currentTime = clamped;
+            }
+            pendingSeekSec = null;
+          } catch (_) {
+            pendingSeekSec = clamped;
+          }
+        } else {
+          pendingSeekSec = clamped;
+        }
+      }
+
+      function getPlayTimeSec(now) {
+        if (
+          audio &&
+          !audio.paused &&
+          !audio.muted &&
+          !audio.ended &&
+          audio.readyState >= 2 &&
+          meta &&
+          meta.duration > 0
+        ) {
+          const t = audio.currentTime % meta.duration;
+          activeOffsetSec = t;
+          phaseStartMs = now;
+          return t;
+        }
+        const elapsedSec = (now - phaseStartMs) / 1000;
+        return (activeOffsetSec + elapsedSec) % meta.duration;
+      }
+
+      function startAudioAt(targetSec) {
+        if (!audio) return;
+        audio.muted = false;
+        applyAudioSeek(targetSec);
+        const pr = audio.play();
+        if (pr && typeof pr.then === "function") {
+          pr.then(() => {
+            audioUnlocked = true;
+            if (phase === "play" && audio && !audio.muted && !audio.paused) {
+              detachUnlockListeners();
+            }
+          }).catch(() => {
+            attachUnlockListeners();
+          });
+        }
+      }
+
+      function unlockFromGesture() {
+        if (!audio) {
+          detachUnlockListeners();
+          return;
+        }
+        if (phase === "play") {
+          if (!audio.paused && !audio.muted && !audio.ended) {
+            detachUnlockListeners();
+            return;
+          }
+          startAudioAt(getPlayTimeSec(performance.now()));
+          return;
+        }
+
+        // During boot/intro, silently unlock the audio element so play starts with sound
+        if (audioUnlocked) return;
+        audio.muted = true;
+        const pr = audio.play();
+        if (pr && typeof pr.then === "function") {
+          pr.then(() => {
+            audioUnlocked = true;
+            if (!audio) return;
+            if (phase !== "play") {
+              audio.pause();
+              try {
+                audio.currentTime = 0;
+              } catch (_) {}
+            } else {
+              startAudioAt(getPlayTimeSec(performance.now()));
+            }
+          }).catch(() => {});
+        }
+      }
+
+      function unlockFromKey(e) {
+        if (e.key === "Escape") return;
+        if ((e.ctrlKey || e.metaKey) && ["+", "-", "=", "0", "s", "S"].includes(e.key)) return;
+        unlockFromGesture();
+      }
+
+      function setupAudio() {
+        if (!meta || !meta.hasAudio || !meta.audioFile) return;
+        audio = new Audio(`/data/${VIDEO_ID}/${meta.audioFile}`);
+        audio.preload = "auto";
+        audio.loop = true;
+        audio.playsInline = true;
+
+        audio.addEventListener("loadedmetadata", () => {
+          if (pendingSeekSec !== null && phase === "play" && audio && !audio.muted) {
+            applyAudioSeek(pendingSeekSec);
+          }
+        });
+        audio.addEventListener("playing", () => {
+          if (audio && !audio.muted && phase === "play") {
+            audioUnlocked = true;
+            detachUnlockListeners();
+          }
+        });
+        audio.addEventListener("error", () => {
+          detachUnlockListeners();
+          audio = null;
+        });
+
+        audio.load();
+        attachUnlockListeners();
+      }
 
       function spawnAmbient() {
         const count = Math.min(1200, Math.max(500, Math.floor((cssW * cssH) / 360)));
@@ -565,11 +710,11 @@ WATCH_TEMPLATE = """<!doctype html>
           if (elapsed >= maxEndMs) {
             phase = "play";
             phaseStartMs = now;
+            activeOffsetSec = introFrameIdx / meta.fps;
+            startAudioAt(activeOffsetSec);
           }
         } else if (phase === "play") {
-          const elapsedSec = (now - phaseStartMs) / 1000;
-          const startOffsetSec = introFrameIdx / meta.fps;
-          const t = (startOffsetSec + elapsedSec) % meta.duration;
+          const t = getPlayTimeSec(now);
           const frameIdx = Math.min(meta.frameCount - 1, Math.max(0, Math.floor(t * meta.fps)));
           ctx.fillStyle = "#000";
           ctx.fillRect(0, 0, cssW, cssH);
@@ -601,6 +746,8 @@ WATCH_TEMPLATE = """<!doctype html>
           if (!metaRes.ok) throw new Error("Failed to load metadata");
           meta = await metaRes.json();
           cellCount = meta.cols * meta.rows;
+
+          setupAudio();
 
           const frameRes = await fetch(`/data/${VIDEO_ID}/frames.bin.gz`);
           if (!frameRes.ok) throw new Error("Failed to load frames");
@@ -736,12 +883,13 @@ async def store_restore_all(bot) -> tuple[list[str], list[str]]:
                 tmp_dir.mkdir(parents=True, exist_ok=True)
                 with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
                     names = set(zf.namelist())
-                    if not ALLOWED_FILES.issubset(names):
+                    if not REQUIRED_FILES.issubset(names):
                         print(f"Skipping invalid archive for {video_id}")
                         skipped.append(video_id)
                         continue
                     for fname in ALLOWED_FILES:
-                        (tmp_dir / fname).write_bytes(zf.read(fname))
+                        if fname in names:
+                            (tmp_dir / fname).write_bytes(zf.read(fname))
 
                 shutil.rmtree(target_dir, ignore_errors=True)
                 tmp_dir.rename(target_dir)
@@ -861,6 +1009,7 @@ def list_local_items() -> list[dict]:
                 "id": entry.name,
                 "title": str(meta.get("title") or entry.name),
                 "mode": "B&W" if meta.get("mode") == "bw" else "Color",
+                "hasAudio": bool(meta.get("hasAudio")),
                 "sizeKB": meta.get("sizeKB", 0),
                 "createdAt": str(meta.get("createdAt") or ""),
                 "mtime": meta_path.stat().st_mtime,
@@ -883,8 +1032,9 @@ def _build_list_chunks(items: list[dict], heading: str) -> list[tuple[str, Inlin
         for idx, item in enumerate(batch, start=start + 1):
             vid = item["id"]
             watch_url = f"{BASE_URL}/watch/{vid}"
+            audio_tag = ", Audio" if item.get("hasAudio") else ""
             lines.append(
-                f"{idx}. {item['title']} ({item['mode']}, {item['sizeKB']} KB)\n   {watch_url}"
+                f"{idx}. {item['title']} ({item['mode']}{audio_tag}, {item['sizeKB']} KB)\n   {watch_url}"
             )
 
             row: list[InlineKeyboardButton] = []
@@ -915,12 +1065,21 @@ def serve_data(video_id: str, filename: str):
     if not (target_dir / filename).exists():
         abort(404)
 
-    mime = "application/json" if filename == "meta.json" else "application/octet-stream"
+    if filename == "meta.json":
+        mime = "application/json"
+        conditional = False
+    elif filename == "frames.bin.gz":
+        mime = "application/octet-stream"
+        conditional = False
+    else:
+        mime = "audio/mp4"
+        conditional = True
+
     return send_from_directory(
         target_dir,
         filename,
         mimetype=mime,
-        conditional=False,
+        conditional=conditional,
         max_age=86400,
     )
 
@@ -1034,7 +1193,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         f"Send me any video (under 20 MB).\n"
-        f"It will be stored in {STORE_CHAT_ID} and auto-restored on every restart until you delete it.\n\n"
+        f"It will be stored in {STORE_CHAT_ID} with audio and auto-restored on every restart until you delete it.\n\n"
         "Commands:\n"
         "/list - View all hosted animations and live links\n"
         "/delete <id> - Remove an animation from hosting and the channel"
@@ -1236,14 +1395,15 @@ async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE
             "Hosted locally for this run only."
         )
 
+    audio_note = "with audio" if meta.get("hasAudio") else "no audio"
     print(
-        f"Converted {video_id} ({label}): {meta['cols']}x{meta['rows']}, "
+        f"Converted {video_id} ({label}, {audio_note}): {meta['cols']}x{meta['rows']}, "
         f"{meta['frameCount']} frames, {meta['sizeKB']} KB in {elapsed:.2f}s"
     )
 
     watch_url = f"{BASE_URL}/watch/{video_id}"
     msg = (
-        f"Ready ({label}) - {title}\n"
+        f"Ready ({label}, {audio_note}) - {title}\n"
         f"ID: {video_id}\n"
         f"{watch_url}\n"
         f"{backup_note}"
