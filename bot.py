@@ -652,4 +652,98 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     input_path = UPLOAD_DIR / f"{job_id}.mp4"
 
     try:
-        tg_file = await context.bot
+        tg_file = await context.bot.get_file(media.file_id)
+        await tg_file.download_to_drive(custom_path=input_path)
+    except Exception as exc:
+        await status.edit_text(f"Download failed: {exc}")
+        return
+
+    PENDING_JOBS[job_id] = {
+        "path": str(input_path),
+        "user_id": str(update.effective_user.id),
+    }
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("B&W ASCII (140 cols)", callback_data=f"bw:{job_id}"),
+                InlineKeyboardButton("Colorful ASCII (110 cols)", callback_data=f"color:{job_id}"),
+            ]
+        ]
+    )
+    await status.edit_text("Style choose karo:", reply_markup=keyboard)
+
+
+async def handle_style_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+
+    mode, job_id = query.data.split(":", 1)
+    job = PENDING_JOBS.get(job_id)
+    if not job:
+        await query.edit_message_text("Ye job expire ho gaya ya pehle hi process ho chuka hai.")
+        return
+
+    if job["user_id"] != str(query.from_user.id):
+        await query.answer("Ye button aapke video ke liye nahi hai.", show_alert=True)
+        return
+
+    PENDING_JOBS.pop(job_id, None)
+    input_path = job["path"]
+    video_id = uuid.uuid4().hex[:10]
+    output_dir = OUTPUT_DIR / video_id
+
+    label = "B&W ASCII" if mode == "bw" else "Colorful ASCII"
+    await query.edit_message_text(f"{label} live animation ban raha hai... thoda wait karo.")
+
+    try:
+        await asyncio.to_thread(
+            convert_video_to_ascii_web, input_path, str(output_dir), mode
+        )
+    except Exception as exc:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        await query.edit_message_text(f"Conversion error: {exc}")
+        return
+    finally:
+        if os.path.exists(input_path):
+            os.remove(input_path)
+
+    watch_url = f"{BASE_URL}/watch/{video_id}"
+    is_public_https = (
+        BASE_URL.startswith("https://")
+        and "localhost" not in BASE_URL
+        and "127.0.0.1" not in BASE_URL
+    )
+
+    msg = f"Ready ({label})!\nLink: {watch_url}\n(Double-tap = intro replay, single tap = sound)"
+    if is_public_https:
+        btn = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("Open Live ASCII", url=watch_url)]]
+        )
+        await query.edit_message_text(msg, reply_markup=btn)
+    else:
+        await query.edit_message_text(msg)
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN missing hai.")
+
+    server_thread = threading.Thread(target=run_web_server, daemon=True)
+    server_thread.start()
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(
+        MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video)
+    )
+    app.add_handler(
+        CallbackQueryHandler(handle_style_choice, pattern=r"^(bw|color):[a-f0-9]{8}$")
+    )
+
+    print(f"Bot running! Web server: {BASE_URL} (port {PORT})")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
