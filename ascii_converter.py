@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 ASCII_CHARS = " .:-=+*#%@"
-CELL_RATIO = 0.58  # Courier New Bold approx CELL_W / CELL_H
+CELL_RATIO = 0.58  # Approximate Courier New Bold CELL_W / CELL_H
 MAX_DURATION_SEC = 60.0
 
 
@@ -16,16 +16,16 @@ def convert_video_to_ascii_web(
     mode: str = "color",
 ) -> dict:
     """
-    Video ko pure live HTML5 canvas ke liye gzipped ASCII binary grid me convert karta hai.
-    mode='bw'    -> Script 1 style (crisp monochrome grid, max 9000 cells)
-    mode='color' -> Script 2 style (original RGB colors, max 7200 cells)
+    Convert a video into a gzipped ASCII binary grid for live HTML5 canvas playback.
+    mode='bw'    -> Crisp monochrome grid (up to 5200 cells)
+    mode='color' -> Original RGB color grid (up to 4000 cells)
     """
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     cap = cv2.VideoCapture(input_path)
     if not cap.isOpened():
-        raise RuntimeError("Error: Cannot open video!")
+        raise RuntimeError("Error: Cannot open video.")
 
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     if not src_fps or np.isnan(src_fps) or src_fps <= 0:
@@ -37,23 +37,28 @@ def convert_video_to_ascii_web(
     ret, first_frame = cap.read()
     if not ret:
         cap.release()
-        raise RuntimeError("No frames found in video!")
+        raise RuntimeError("No frames found in video.")
 
     h, w = first_frame.shape[:2]
 
     if mode == "bw":
-        cols = 140
-        max_cells = 9000
-        target_fps = min(src_fps, 24.0 if est_duration <= 30 else 18.0)
-    else:
-        cols = 110
-        max_cells = 7200
+        cols = 130
+        max_cells = 5200
         if est_duration <= 20:
-            target_fps = min(src_fps, 24.0)
+            target_fps = min(src_fps, 20.0)
         elif est_duration <= 40:
-            target_fps = min(src_fps, 18.0)
+            target_fps = min(src_fps, 16.0)
         else:
             target_fps = min(src_fps, 14.0)
+    else:
+        cols = 104
+        max_cells = 4000
+        if est_duration <= 20:
+            target_fps = min(src_fps, 18.0)
+        elif est_duration <= 40:
+            target_fps = min(src_fps, 15.0)
+        else:
+            target_fps = min(src_fps, 12.0)
 
     target_fps = max(1.0, float(target_fps))
 
@@ -68,10 +73,9 @@ def convert_video_to_ascii_web(
 
     frame_idx = 0
     next_sample_idx = 0
-    frame = first_frame
 
     try:
-        while ret:
+        while True:
             cur_time = frame_idx / src_fps
             frame_idx += 1
 
@@ -84,44 +88,64 @@ def convert_video_to_ascii_web(
                     next_sample_idx += 1
                     target_time = next_sample_idx / target_fps
 
+                if frame_idx == 1:
+                    frame = first_frame
+                else:
+                    ok, frame = cap.retrieve()
+                    if not ok or frame is None:
+                        break
+
                 small = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
                 gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
                 raw_grays.append(gray)
                 if mode == "color":
                     raw_rgbs.append(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
 
-            ret, frame = cap.read()
+            if not cap.grab():
+                break
     finally:
         cap.release()
 
     if not raw_grays:
-        raise RuntimeError("No usable frames extracted from video!")
+        raise RuntimeError("No usable frames extracted from video.")
 
-    # Fixed global contrast (5th-95th percentile) taaki brightness flicker na ho
-    sample_count = min(len(raw_grays), 120)
+    # Fixed global contrast (5th-95th percentile) to prevent brightness flicker
+    sample_count = min(len(raw_grays), 60)
     sample_positions = np.linspace(0, len(raw_grays) - 1, sample_count, dtype=int)
-    stack = np.stack([raw_grays[i] for i in sample_positions], axis=0).astype(np.float32)
+    stack = np.stack([raw_grays[i] for i in sample_positions], axis=0)
     lo = float(np.percentile(stack, 5))
     hi = float(np.percentile(stack, 95))
     if hi - lo < 1e-5:
         hi = lo + 1.0
 
+    inv_range = 1.0 / (hi - lo)
     max_index = len(ASCII_CHARS) - 1
     frames_gz_path = out_path / "frames.bin.gz"
 
-    with gzip.open(frames_gz_path, "wb", compresslevel=6) as gz:
+    with gzip.open(frames_gz_path, "wb", compresslevel=3) as gz:
         for i, gray in enumerate(raw_grays):
-            norm = np.clip((gray.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0)
+            norm = np.clip((gray.astype(np.float32) - lo) * inv_range, 0.0, 1.0)
             indices = (norm * max_index).astype(np.uint8)
-            gz.write(indices.tobytes())
 
-            if mode == "color":
+            if mode == "bw":
+                gz.write(indices.tobytes())
+            else:
                 rgb = raw_rgbs[i]
-                rgb_q = np.where(indices[:, :, None] > 0, rgb & 0xF8, 0).astype(np.uint8)
-                gz.write(rgb_q[:, :, 0].tobytes())
-                gz.write(rgb_q[:, :, 1].tobytes())
-                gz.write(rgb_q[:, :, 2].tobytes())
+                # 4-bit per channel preserves pure white (#ffffff) while shrinking payload
+                rgb_q = (rgb & 0xF0) | (rgb >> 4)
+                rgb_q = np.where(indices[:, :, None] > 0, rgb_q, 0).astype(np.uint8)
+                gz.write(
+                    b"".join(
+                        (
+                            indices.tobytes(),
+                            rgb_q[:, :, 0].tobytes(),
+                            rgb_q[:, :, 1].tobytes(),
+                            rgb_q[:, :, 2].tobytes(),
+                        )
+                    )
+                )
 
+    size_kb = frames_gz_path.stat().st_size / 1024.0
     meta = {
         "mode": mode,
         "cols": cols,
@@ -131,6 +155,7 @@ def convert_video_to_ascii_web(
         "duration": round(len(raw_grays) / target_fps, 4),
         "chars": ASCII_CHARS,
         "cellRatio": CELL_RATIO,
+        "sizeKB": round(size_kb, 1),
     }
 
     with open(out_path / "meta.json", "w", encoding="utf-8") as mf:
