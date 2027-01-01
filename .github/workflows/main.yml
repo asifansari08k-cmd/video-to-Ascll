@@ -17,41 +17,6 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - name: Clear paused flag (arm auto-restart)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import json, os, urllib.error, urllib.request
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GH_TOKEN"]
-          headers = {
-              "Accept": "application/vnd.github+json",
-              "Authorization": f"Bearer {token}",
-              "X-GitHub-Api-Version": "2026-03-10",
-              "User-Agent": "ascii-studio-bot",
-          }
-
-          def req(method, path):
-              r = urllib.request.Request(
-                  f"https://api.github.com{path}", headers=headers, method=method
-              )
-              try:
-                  with urllib.request.urlopen(r, timeout=20) as resp:
-                      body = resp.read()
-                      return resp.status, (json.loads(body.decode("utf-8")) if body else None)
-              except urllib.error.HTTPError as exc:
-                  return exc.code, None
-
-          status, data = req("GET", f"/repos/{repo}/releases/tags/bot-paused")
-          if status == 200 and isinstance(data, dict) and "id" in data:
-              req("DELETE", f"/repos/{repo}/releases/{data['id']}")
-              print("Cleared bot-paused release.")
-          req("DELETE", f"/repos/{repo}/git/refs/tags/bot-paused")
-          print("Auto-restart armed.")
-          PY
-
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -74,52 +39,68 @@ jobs:
             pip install python-telegram-bot opencv-python-headless pillow numpy flask
           fi
 
-      - name: Install cloudflared
+      - name: Install ngrok
         run: |
-          curl -fsSL -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i cloudflared.deb
-          rm -f cloudflared.deb
-          cloudflared --version
+          curl -sSL https://ngrok-agent.s3.amazonaws.com/ngrok.asc \
+            | sudo tee /etc/apt/trusted.gpg.d/ngrok.asc >/dev/null
+          echo "deb https://ngrok-agent.s3.amazonaws.com bookworm main" \
+            | sudo tee /etc/apt/sources.list.d/ngrok.list
+          sudo apt-get update
+          sudo apt-get install -y ngrok
+          ngrok version
 
-      - name: Start Cloudflare Tunnel and Telegram Bot
+      - name: Start ngrok and Telegram Bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+          NGROK_URL: "https://denial-trench-uncrown.ngrok-free.dev"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           ADMIN_ID: "8558656037"
           STORE_CHAT_ID: "@filestoreing"
-          PORT: "8000"
+          PORT: "8080"
         run: |
           set -euo pipefail
 
-          TUNNEL_LOG="$(mktemp)"
+          if [ -z "${NGROK_AUTHTOKEN:-}" ]; then
+            echo "Error: NGROK_AUTHTOKEN secret is missing."
+            exit 1
+          fi
+
+          ngrok config add-authtoken "$NGROK_AUTHTOKEN"
+
+          NGROK_LOG="$(mktemp)"
           cleanup() {
-            if [ -n "${TUNNEL_PID:-}" ]; then
-              kill "$TUNNEL_PID" 2>/dev/null || true
+            if [ -n "${NGROK_PID:-}" ]; then
+              kill "$NGROK_PID" 2>/dev/null || true
             fi
-            rm -f "$TUNNEL_LOG"
+            rm -f "$NGROK_LOG"
           }
           trap cleanup EXIT
 
-          cloudflared tunnel --url "http://localhost:${PORT}" > "$TUNNEL_LOG" 2>&1 &
-          TUNNEL_PID=$!
+          HOST="${NGROK_URL#https://}"
+          HOST="${HOST#http://}"
+          HOST="${HOST%%/*}"
 
-          BASE_URL=""
+          ngrok http --url="$HOST" "http://localhost:${PORT}" --log=stdout > "$NGROK_LOG" 2>&1 &
+          NGROK_PID=$!
+
+          BASE_URL="$NGROK_URL"
           for i in $(seq 1 30); do
-            BASE_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | head -n 1 || true)
-            if [ -n "$BASE_URL" ]; then
+            if curl -fsS http://127.0.0.1:4040/api/tunnels >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
 
-          if [ -z "$BASE_URL" ]; then
-            echo "Error: Could not get Cloudflare tunnel URL. Log:"
-            cat "$TUNNEL_LOG"
+          if ! curl -fsS http://127.0.0.1:4040/api/tunnels >/dev/null 2>&1; then
+            echo "Error: Could not start ngrok tunnel. Log:"
+            cat "$NGROK_LOG"
             exit 1
           fi
 
+          BASE_URL="${BASE_URL%/}"
           echo "Public Web URL: $BASE_URL"
           export BASE_URL PORT
           python -u bot.py
